@@ -18,7 +18,8 @@ Apply strict professional photography composition principles:
 Return ONLY valid JSON matching the schema:
 - x, y: Top-left corner of the ideal crop box (normalized 0.0 to 1.0, where 0.0 is left/top and 1.0 is right/bottom).
 - width, height: Size of the ideal crop box (normalized 0.18 to 0.94), ensuring x + width <= 0.98 and y + height <= 0.98.
-- recommendedZoom: Suggested optical/digital lens step (".5x", "1x", "2x", or "4x"). Choose "2x" when isolating a smaller subject improves impact.
+- subjectLabel: Short, concise English name of the detected main subject in all lowercase (2 to 4 words, e.g. "orange lifebuoy ring", "palm tree silhouette", "vintage car headlight").
+- recommendedZoom: Exact decimal number between 0.5 and 5.0 (e.g. 2.2) needed to frame the subject perfectly full-frame without clipping.
 - tip: One ultra-concise, inspiring, actionable composition tip (max 6 words, English, e.g. "Frame the palm against the sky" or "Place horizon on lower third").`;
 
 const RESPONSE_SCHEMA = {
@@ -40,17 +41,20 @@ const RESPONSE_SCHEMA = {
       type: 'NUMBER',
       description: 'Normalized height of the optimal crop (0.18 to 0.94)',
     },
-    recommendedZoom: {
+    subjectLabel: {
       type: 'STRING',
-      enum: ['.5x', '1x', '2x', '4x'],
-      description: 'Recommended zoom level for the shot',
+      description: 'Short, concise lowercase English name for the detected main subject (2-4 words, e.g. "orange lifebuoy ring")',
+    },
+    recommendedZoom: {
+      type: 'NUMBER',
+      description: 'Exact decimal zoom factor between 0.5 and 5.0 (e.g. 2.2) needed to frame the subject perfectly',
     },
     tip: {
       type: 'STRING',
       description: 'Short, actionable composition tip (max 6 words)',
     },
   },
-  required: ['x', 'y', 'width', 'height', 'recommendedZoom', 'tip'],
+  required: ['x', 'y', 'width', 'height', 'subjectLabel', 'recommendedZoom', 'tip'],
 };
 
 // Begrenzt und bereinigt die zurückgegebenen Koordinaten serverseitig
@@ -63,6 +67,35 @@ function sanitizeResult(raw) {
   if (![rx, ry, rw, rh].every(Number.isFinite)) {
     return null;
   }
+
+  const width = Number(Math.min(0.94, Math.max(0.18, rw)).toFixed(4));
+  const height = Number(Math.min(0.94, Math.max(0.18, rh)).toFixed(4));
+  const x = Number(Math.min(0.98 - width, Math.max(0.02, rx)).toFixed(4));
+  const y = Number(Math.min(0.98 - height, Math.max(0.02, ry)).toFixed(4));
+
+  const rawLabel =
+    typeof raw?.subjectLabel === 'string'
+      ? raw.subjectLabel
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9\s-]/g, '')
+          .replace(/\s+/g, ' ')
+      : '';
+  const subjectLabel = rawLabel.length > 0 ? rawLabel.slice(0, 48) : 'main focal subject';
+
+  const parsedZoom = Number(raw?.recommendedZoom);
+  const fallbackZoom = Math.min(5.0, Math.max(0.5, 0.85 / Math.max(width, height)));
+  const recommendedZoom = Number(
+    Math.min(5.0, Math.max(0.5, Number.isFinite(parsedZoom) ? parsedZoom : fallbackZoom)).toFixed(1)
+  );
+
+  const tip =
+    typeof raw?.tip === 'string' && raw.tip.trim().length > 0
+      ? raw.tip.trim().slice(0, 64)
+      : 'Align subject on rule of thirds';
+
+  return { x, y, width, height, subjectLabel, recommendedZoom, tip };
+}
 
   const width = Number(Math.min(0.94, Math.max(0.18, rw)).toFixed(4));
   const height = Number(Math.min(0.94, Math.max(0.18, rh)).toFixed(4));
@@ -131,7 +164,7 @@ export default async function handler(req, res) {
             role: 'user',
             parts: [
               {
-                text: `Target viewfinder aspect ratio: ${aspectRatio}. Find the strongest photographic crop box (normalized 0.0-1.0), recommended zoom, and one short composition tip.`,
+                text: `Target viewfinder aspect ratio: ${aspectRatio}. Find the strongest photographic crop box (normalized 0.0-1.0), a lowercase 2-4 word subjectLabel, an exact decimal recommendedZoom (0.5 to 5.0), and one short composition tip.`,
               },
               {
                 inline_data: {
