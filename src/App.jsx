@@ -2055,7 +2055,10 @@ function AnalogFilmEditor({ photo, onClose, onSave }) {
   const renderHighResExport = useCallback(() => {
     if (!loadedImg) return null;
     const exportCanvas = document.createElement('canvas');
-    const maxRes = photo.isRaw ? 2200 : 1440;
+    const naturalMax = Math.max(loadedImg.naturalWidth || 0, loadedImg.naturalHeight || 0);
+    const maxRes = photo.isRaw
+      ? Math.max(2400, Math.min(3840, naturalMax || 3840))
+      : Math.max(1440, Math.min(3840, naturalMax || 2160));
     renderAnalogFilmToCanvas(
       exportCanvas,
       loadedImg,
@@ -2153,7 +2156,7 @@ function AnalogFilmEditor({ photo, onClose, onSave }) {
       if (!exportCanvas) return;
 
       const mime = photo.isRaw ? 'image/png' : 'image/jpeg';
-      const exportedUrl = exportCanvas.toDataURL(mime, 0.92);
+      const exportedUrl = exportCanvas.toDataURL(mime, 0.96);
       onSave({
         ...photo,
         url: exportedUrl,
@@ -3375,6 +3378,8 @@ export default function App() {
   const [isRaw, setIsRaw] = useState(true);
   const [flashMode, setFlashMode] = useState('off'); // 'off' | 'on' | 'auto'
   const [zoomIndex, setZoomIndex] = useState(1); // Standard: 1x
+  const [hwZoomCaps, setHwZoomCaps] = useState(null); // { min, max, step } aus track.getCapabilities()
+  const [hwZoomFailed, setHwZoomFailed] = useState(false);
   const [showGrid, setShowGrid] = useState(true);
   const [timerSeconds, setTimerSeconds] = useState(0); // 0 | 3 | 10
   const [poseIndex, setPoseIndex] = useState(0); // 0 = off
@@ -3499,6 +3504,18 @@ export default function App() {
   const currentIso = ISO_STEPS[isoIndex].value;
   const currentEv = EV_STEPS[evIndex].value;
 
+  // Hybrid-Zoom-Berechnung: Hardware-Zoom bis zum Geräte-Maximum, darüber sauberer Digital-Zoom bis 8x
+  const hasHardwareZoom = !isDemoMode && !hwZoomFailed && hwZoomCaps !== null;
+  const targetHwZoom = hasHardwareZoom
+    ? Math.min(hwZoomCaps.max, Math.max(hwZoomCaps.min, currentZoom.value))
+    : 1;
+  const activeDigitalZoom = isDemoMode
+    ? currentZoom.scale
+    : hasHardwareZoom
+      ? Math.max(1, currentZoom.value / targetHwZoom)
+      : Math.max(1, currentZoom.value);
+  const effectiveZoomScale = isDemoMode ? currentZoom.scale : targetHwZoom * activeDigitalZoom;
+
   // Sensor-Rausch-Textur einmalig für ISO 1600/3200 erzeugen
   useEffect(() => {
     const nc = createNoiseCanvas(128);
@@ -3506,24 +3523,11 @@ export default function App() {
     try {
       setNoiseDataUrl(nc.toDataURL('image/png'));
     } catch {
-      // Fallback ignorieren
+      // Fallback falls toDataURL nicht verfügbar ist
     }
   }, []);
 
-  // Galerie sicher im localStorage persistieren (inkl. Quota-Fallback)
-  const persistPhotosToStorage = useCallback((photoList) => {
-    try {
-      localStorage.setItem(GALLERY_STORAGE_KEY, JSON.stringify(photoList));
-    } catch {
-      try {
-        localStorage.setItem(GALLERY_STORAGE_KEY, JSON.stringify(photoList.slice(0, 6)));
-      } catch {
-        // localStorage nicht verfügbar oder voll
-      }
-    }
-  }, []);
-
-  // iOS-Video-Attribute zwingend per JavaScript vor srcObject setzen
+  // iOS-Safari-Video-Attribute zwingend vor srcObject setzen
   const applyIosVideoAttributes = useCallback((video) => {
     if (!video) return;
     video.muted = true;
@@ -3534,23 +3538,33 @@ export default function App() {
     video.setAttribute('muted', 'true');
   }, []);
 
-  // Direkter Click-Handler für iOS-Autoplay-Fallback (ruft video.play() direkt in der User-Geste auf)
+  // iOS-Autoplay-Fallback direkt im Nutzer-Klick starten
   const handleActivateCamera = useCallback(() => {
     const video = videoRef.current;
     if (!video) return;
     applyIosVideoAttributes(video);
-    setNeedsCameraActivation(false);
-    const playPromise = video.play();
-    if (playPromise && typeof playPromise.catch === 'function') {
-      playPromise.catch(() => {
-        if (video.paused) {
-          setNeedsCameraActivation(true);
-        }
-      });
-    }
+    video
+      .play()
+      .then(() => setNeedsCameraActivation(false))
+      .catch(() => setNeedsCameraActivation(true));
   }, [applyIosVideoAttributes]);
 
-  // Kamera-Stream starten & sauber aufräumen (begrenzt auf 1280x720 für iPhone Safari 60 FPS)
+  // Fotos sicher im localStorage speichern (mit Quota-Fallback)
+  const persistPhotosToStorage = useCallback((list) => {
+    try {
+      const trimmed = list.slice(0, 18);
+      localStorage.setItem(GALLERY_STORAGE_KEY, JSON.stringify(trimmed));
+    } catch {
+      try {
+        const minimal = list.slice(0, 6);
+        localStorage.setItem(GALLERY_STORAGE_KEY, JSON.stringify(minimal));
+      } catch {
+        // Speicherlimit erreicht — State bleibt im Arbeitsspeicher erhalten
+      }
+    }
+  }, []);
+
+  // Kamera-Stream starten & sauber aufräumen (4K Maximum für iOS Safari; Sparkle-Offscreen bleibt 64×85px)
   const startCamera = useCallback(async (mode) => {
     const requestId = ++cameraRequestIdRef.current;
 
@@ -3562,6 +3576,8 @@ export default function App() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       setCameraError('Camera API unavailable');
       setNeedsCameraActivation(false);
+      setHwZoomCaps(null);
+      setHwZoomFailed(false);
       setIsDemoMode(true);
       return;
     }
@@ -3570,8 +3586,8 @@ export default function App() {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: mode,
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
+          width: { ideal: 3840 },
+          height: { ideal: 2160 },
         },
         audio: false,
       });
@@ -3584,6 +3600,40 @@ export default function App() {
       streamRef.current = stream;
       setCameraError(null);
       setIsDemoMode(false);
+
+      // Nativen Hardware-Zoom über track.getCapabilities() auslesen
+      const videoTrack = stream.getVideoTracks()[0];
+      if (videoTrack && typeof videoTrack.getCapabilities === 'function') {
+        try {
+          const capabilities = videoTrack.getCapabilities();
+          if (
+            capabilities &&
+            capabilities.zoom &&
+            typeof capabilities.zoom.min === 'number' &&
+            typeof capabilities.zoom.max === 'number' &&
+            capabilities.zoom.max > capabilities.zoom.min
+          ) {
+            setHwZoomCaps({
+              min: capabilities.zoom.min,
+              max: capabilities.zoom.max,
+              step:
+                typeof capabilities.zoom.step === 'number' && capabilities.zoom.step > 0
+                  ? capabilities.zoom.step
+                  : 0.1,
+            });
+            setHwZoomFailed(false);
+          } else {
+            setHwZoomCaps(null);
+            setHwZoomFailed(false);
+          }
+        } catch {
+          setHwZoomCaps(null);
+          setHwZoomFailed(false);
+        }
+      } else {
+        setHwZoomCaps(null);
+        setHwZoomFailed(false);
+      }
 
       const video = videoRef.current;
       if (video) {
@@ -3600,6 +3650,8 @@ export default function App() {
       if (requestId !== cameraRequestIdRef.current) return;
       setCameraError(err?.message || 'Camera access denied');
       setNeedsCameraActivation(false);
+      setHwZoomCaps(null);
+      setHwZoomFailed(false);
       setIsDemoMode(true);
     }
   }, [applyIosVideoAttributes]);
@@ -3614,6 +3666,8 @@ export default function App() {
         streamRef.current = null;
       }
       setNeedsCameraActivation(false);
+      setHwZoomCaps(null);
+      setHwZoomFailed(false);
     }
 
     return () => {
@@ -3624,6 +3678,29 @@ export default function App() {
       }
     };
   }, [facingMode, isDemoMode, startCamera]);
+
+  // Echten Hardware-Zoom auf den aktiven Video-Track anwenden (bis capabilities.zoom.max)
+  useEffect(() => {
+    if (isDemoMode || !hwZoomCaps || hwZoomFailed) return;
+    const stream = streamRef.current;
+    const track = stream?.getVideoTracks()?.[0];
+    if (!track || typeof track.applyConstraints !== 'function') return;
+
+    const clampedZoom = Math.min(hwZoomCaps.max, Math.max(hwZoomCaps.min, currentZoom.value));
+    let cancelled = false;
+
+    track
+      .applyConstraints({ advanced: [{ zoom: clampedZoom }] })
+      .catch(() => {
+        if (!cancelled) {
+          setHwZoomFailed(true);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentZoom.value, hwZoomCaps, hwZoomFailed, isDemoMode]);
 
   // iOS Safari playsinline-Attribute nach Mount sicherstellen
   useEffect(() => {
@@ -3684,7 +3761,7 @@ export default function App() {
         ANALYSIS_H,
         sourceEl,
         currentAspect.ratio,
-        currentZoom.scale,
+        activeDigitalZoom,
         facingMode === 'user'
       );
       if (!drawn) return false;
@@ -3706,7 +3783,7 @@ export default function App() {
       lostFramesRef.current = 0;
       return true;
     },
-    [currentAspect.ratio, currentZoom.scale, facingMode, getAnalysisContext, isDemoMode]
+    [activeDigitalZoom, currentAspect.ratio, facingMode, getAnalysisContext, isDemoMode]
   );
 
   // 1. EINMAL SCANNEN & EINRASTEN (Optional via Vision-KI /api/scan, mit lautlosem lokalem 64×85px Fallback → Lock + 16×16 Template)
@@ -3756,7 +3833,7 @@ export default function App() {
           ANALYSIS_H,
           sourceEl,
           currentAspect.ratio,
-          currentZoom.scale,
+          activeDigitalZoom,
           facingMode === 'user'
         )
       ) {
@@ -3796,7 +3873,7 @@ export default function App() {
             ANALYSIS_H,
             sourceEl,
             currentAspect.ratio,
-            currentZoom.scale,
+            activeDigitalZoom,
             facingMode === 'user'
           )
         ) {
@@ -3844,7 +3921,7 @@ export default function App() {
     const snapshot = captureScanSnapshotJpeg(
       getActiveSourceEl(),
       currentAspect.ratio,
-      currentZoom.scale,
+      activeDigitalZoom,
       facingMode === 'user'
     );
 
@@ -3923,10 +4000,10 @@ export default function App() {
         runLocalFallback();
       });
   }, [
+    activeDigitalZoom,
     anchorTemplateFromBox,
     currentAspect.label,
     currentAspect.ratio,
-    currentZoom.scale,
     currentZoom.value,
     facingMode,
     getAnalysisContext,
@@ -3965,7 +4042,7 @@ export default function App() {
           ANALYSIS_H,
           sourceEl,
           currentAspect.ratio,
-          currentZoom.scale,
+          activeDigitalZoom,
           facingMode === 'user'
         );
         if (!drawn) return;
@@ -4090,7 +4167,7 @@ export default function App() {
     sparklePhase,
     isDemoMode,
     currentAspect.ratio,
-    currentZoom.scale,
+    activeDigitalZoom,
     currentZoom.value,
     facingMode,
     recommendedZoom,
@@ -4100,7 +4177,7 @@ export default function App() {
   // Wenn der Nutzer während des Trackings den Zoom ändert (z. B. 1x → 2x), skaliert der Rahmen proportional mit und aktualisiert den Tracking-Anker
   useEffect(() => {
     const prevScale = prevZoomScaleRef.current;
-    const nextScale = currentZoom.scale;
+    const nextScale = effectiveZoomScale;
     prevZoomScaleRef.current = nextScale;
 
     if (!sparkleMode || sparklePhase !== 'tracking' || prevScale === nextScale) return;
@@ -4121,12 +4198,12 @@ export default function App() {
       height: newH,
     };
     targetBoxRef.current = updatedBox;
-    // Template kurz nach CSS-Zoom-Transition neu verankern
+    // Template kurz nach Zoom-Wechsel neu verankern
     const refreshId = setTimeout(() => {
       anchorTemplateFromBox(targetBoxRef.current);
-    }, 120);
+    }, 140);
     return () => clearTimeout(refreshId);
-  }, [currentZoom.scale, sparkleMode, sparklePhase, anchorTemplateFromBox]);
+  }, [effectiveZoomScale, sparkleMode, sparklePhase, anchorTemplateFromBox]);
 
   // 60/120-FPS GPU-LERP-Animation: ausschließlich transform: translate3d für Bewegung, KEIN setState im Loop
   useEffect(() => {
@@ -4384,8 +4461,7 @@ export default function App() {
         setIsoIndex(nextIndex);
         setStatusMessage(`ISO ${ISO_STEPS[nextIndex].value}`);
       } else {
-        // Bei EV oder beim Ziehen im AUTO-Modus direkt in EV wechseln
-        if (activeProParam === 'auto') setActiveProParam('ev');
+        setActiveProParam('ev');
         setEvIndex(nextIndex);
         setExposure(EV_STEPS[nextIndex].value);
         setStatusMessage(`Exposure EV ${EV_STEPS[nextIndex].label}`);
@@ -4394,7 +4470,7 @@ export default function App() {
     [activeProParam]
   );
 
-  // Foto aufnehmen auf verstecktem Canvas (RAW = unkomprimiertes Max-Res PNG)
+  // Foto aufnehmen auf verstecktem Canvas in voller nativer 4K-Stream-Auflösung (inkl. präzisem Digital-Zoom-Crop)
   const capturePhoto = useCallback(() => {
     triggerHaptic(10);
     setShutterFlash(true);
@@ -4404,22 +4480,44 @@ export default function App() {
     const canvas = canvasRef.current;
     if (!canvas) return;
 
-    const sourceEl =
-      !isDemoMode && videoRef.current && videoRef.current.readyState >= 2
-        ? videoRef.current
-        : demoCanvasRef.current;
+    const hasLiveVideo =
+      !isDemoMode &&
+      videoRef.current &&
+      videoRef.current.readyState >= 2 &&
+      videoRef.current.videoWidth > 0 &&
+      videoRef.current.videoHeight > 0;
+    const sourceEl = hasLiveVideo ? videoRef.current : demoCanvasRef.current;
 
-    const srcW = sourceEl?.videoWidth || sourceEl?.width || 900;
-    const srcH = sourceEl?.videoHeight || sourceEl?.height || 1200;
+    const srcW = hasLiveVideo ? videoRef.current.videoWidth : sourceEl?.width || 900;
+    const srcH = hasLiveVideo ? videoRef.current.videoHeight : sourceEl?.height || 1200;
+
+    // Basis-Ausschnitt im gewählten Seitenverhältnis aus der vollen nativen videoWidth × videoHeight berechnen
+    const srcRatio = srcW / srcH;
+    let baseCropW = srcW;
+    let baseCropH = srcH;
+    if (srcRatio > currentAspect.ratio) {
+      baseCropW = srcH * currentAspect.ratio;
+    } else {
+      baseCropH = srcW / currentAspect.ratio;
+    }
 
     const useAiCrop = sparkleMode && sparkleAutoCrop;
     const activeSparkleBox = currentBoxRef.current;
-    // RAW speichert in maximaler Auflösung als unkomprimiertes PNG
-    const baseWidth = isRaw ? Math.min(2400, Math.max(1920, srcW)) : 1080;
-    const baseHeight = Math.round(baseWidth / currentAspect.ratio);
 
-    const targetWidth = useAiCrop ? Math.round(baseWidth * activeSparkleBox.width) : baseWidth;
-    const targetHeight = useAiCrop ? Math.round(baseHeight * activeSparkleBox.height) : baseHeight;
+    // Volle native 4K-Auflösung des Streams beim Auslösen beibehalten (nicht auf Bildschirmgröße herunterskalieren)
+    const baseWidth = hasLiveVideo
+      ? Math.max(1, Math.round(baseCropW))
+      : Math.max(Math.round(baseCropW), isRaw ? 1920 : 1080);
+    const baseHeight = hasLiveVideo
+      ? Math.max(1, Math.round(baseCropH))
+      : Math.round(baseWidth / currentAspect.ratio);
+
+    const targetWidth = useAiCrop
+      ? Math.max(1, Math.round(baseWidth * activeSparkleBox.width))
+      : baseWidth;
+    const targetHeight = useAiCrop
+      ? Math.max(1, Math.round(baseHeight * activeSparkleBox.height))
+      : baseHeight;
     canvas.width = targetWidth;
     canvas.height = targetHeight;
 
@@ -4427,27 +4525,17 @@ export default function App() {
     if (!ctx) return;
 
     ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
     ctx.fillStyle = '#000000';
     ctx.fillRect(0, 0, targetWidth, targetHeight);
     ctx.filter = getFilterString();
 
     if (sourceEl) {
-      // Berechne Cover-Crop unter Berücksichtigung von Seitenverhältnis & Zoom
-      const viewRatio = baseWidth / baseHeight;
-      const srcRatio = srcW / srcH;
-
-      let cropW = srcW;
-      let cropH = srcH;
-      if (srcRatio > viewRatio) {
-        cropW = srcH * viewRatio;
-      } else {
-        cropH = srcW / viewRatio;
-      }
-
-      // Zoom anwenden
-      const zoomFactor = currentZoom.scale;
-      cropW = cropW / zoomFactor;
-      cropH = cropH / zoomFactor;
+      // Exakter Source-Crop für den aktiven Digital-Zoom (Hardware-Zoom ist bereits im Video-Stream enthalten)
+      const zoomFactor = Math.max(1, activeDigitalZoom);
+      let cropW = baseCropW / zoomFactor;
+      let cropH = baseCropH / zoomFactor;
 
       let sx = (srcW - cropW) / 2;
       let sy = (srcH - cropH) / 2;
@@ -4484,7 +4572,8 @@ export default function App() {
       ctx.restore();
     }
 
-    const dataUrl = isRaw ? canvas.toDataURL('image/png') : canvas.toDataURL('image/jpeg', 0.9);
+    // Verlustfreies PNG im RAW-Modus bzw. hochqualitatives JPEG (0.96)
+    const dataUrl = isRaw ? canvas.toDataURL('image/png') : canvas.toDataURL('image/jpeg', 0.96);
     const activeShutterLabel = isAutoPro ? exifMeta.shutter : currentShutter.label;
     const evTag = !isAutoPro && currentEv !== 0 ? ` · EV ${EV_STEPS[evIndex].label}` : '';
     const newPhoto = {
@@ -4518,6 +4607,7 @@ export default function App() {
       setEditingPhoto(newPhoto);
     }, 150);
   }, [
+    activeDigitalZoom,
     currentAspect,
     currentEv,
     currentIso,
@@ -5298,7 +5388,7 @@ export default function App() {
                 onPlaying={() => setNeedsCameraActivation(false)}
                 style={{
                   filter: getFilterString(),
-                  transform: `${facingMode === 'user' ? 'scaleX(-1) ' : ''}scale(${currentZoom.scale}) translate3d(0, 0, 0)`,
+                  transform: `${facingMode === 'user' ? 'scaleX(-1) ' : ''}scale(${activeDigitalZoom.toFixed(4)}) translate3d(0, 0, 0)`,
                 }}
                 className="w-full h-full object-cover pointer-events-none will-change-transform transition-transform duration-200 ease-out"
               />
@@ -5335,7 +5425,7 @@ export default function App() {
                 height={960}
                 style={{
                   filter: getFilterString(),
-                  transform: `scale(${currentZoom.scale}) translate3d(0, 0, 0)`,
+                  transform: `scale(${activeDigitalZoom.toFixed(4)}) translate3d(0, 0, 0)`,
                 }}
                 className="w-full h-full object-cover will-change-transform transition-transform duration-300 ease-out cursor-grab active:cursor-grabbing"
               />
