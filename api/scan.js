@@ -97,26 +97,6 @@ function sanitizeResult(raw) {
   return { x, y, width, height, subjectLabel, recommendedZoom, tip };
 }
 
-  const width = Number(Math.min(0.94, Math.max(0.18, rw)).toFixed(4));
-  const height = Number(Math.min(0.94, Math.max(0.18, rh)).toFixed(4));
-  const x = Number(Math.min(0.98 - width, Math.max(0.02, rx)).toFixed(4));
-  const y = Number(Math.min(0.98 - height, Math.max(0.02, ry)).toFixed(4));
-
-  const allowedZooms = new Set(['.5x', '1x', '2x', '4x']);
-  const recommendedZoom = allowedZooms.has(raw?.recommendedZoom)
-    ? raw.recommendedZoom
-    : width < 0.48
-      ? '2x'
-      : '1x';
-
-  const tip =
-    typeof raw?.tip === 'string' && raw.tip.trim().length > 0
-      ? raw.tip.trim().slice(0, 64)
-      : 'Align subject on rule of thirds';
-
-  return { x, y, width, height, recommendedZoom, tip };
-}
-
 export default async function handler(req, res) {
   // CORS-Header für lokale Entwicklung & Preview-Deployments
   res.setHeader('Access-Control-Allow-Origin', '*');
