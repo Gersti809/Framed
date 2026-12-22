@@ -1559,6 +1559,37 @@ function PoseOverlay({ mode }) {
 
 // ================= ANALOG-FILM-EDITOR: PRESETS & CANVAS-ENGINE =================
 const GALLERY_STORAGE_KEY = 'framed_analog_gallery_v1';
+const DEVICE_MODEL_STORAGE_KEY = 'framed_device_model_v1';
+const DEVICE_MODEL_PRESETS = ['iPhone 16 Pro', 'iPhone 17 Pro', 'iPhone 18 Pro'];
+
+// Erkennt das Smartphone-Modell automatisch über User-Agent & Bildschirm-Heuristik
+function detectDefaultDeviceModel() {
+  if (typeof navigator === 'undefined' || typeof window === 'undefined') {
+    return 'iPhone 17 Pro';
+  }
+  const ua = navigator.userAgent || '';
+  const sw = Math.min(window.screen?.width || 393, window.screen?.height || 852);
+  const sh = Math.max(window.screen?.width || 393, window.screen?.height || 852);
+  const dpr = window.devicePixelRatio || 2;
+
+  if (/iPhone/i.test(ua)) {
+    if (sh >= 956 || sw >= 440) return 'iPhone 17 Pro Max';
+    if (sh >= 874 || sw >= 402) return 'iPhone 17 Pro';
+    if (sh >= 932 || sw >= 430) return 'iPhone 16 Pro Max';
+    if (dpr >= 3) return 'iPhone 16 Pro';
+    return 'iPhone Pro';
+  }
+  if (/iPad/i.test(ua)) return 'iPad Pro';
+  const pixelMatch = ua.match(/Pixel\s+[0-9a-zA-Z\s]+?(?=[;)])/i);
+  if (pixelMatch) return pixelMatch[0].trim();
+  if (/Pixel/i.test(ua)) return 'Google Pixel Pro';
+  const galaxyMatch = ua.match(/(SM-[A-Z0-9]+|Galaxy\s+[A-Za-z0-9\s]+?(?=[;)]))/i);
+  if (galaxyMatch) {
+    return galaxyMatch[0].startsWith('SM-') ? 'Samsung Galaxy Ultra' : `Samsung ${galaxyMatch[0].trim()}`;
+  }
+  if (/Android/i.test(ua)) return 'Android Pro';
+  return 'iPhone 17 Pro';
+}
 
 const DEFAULT_EDITOR_STATE = {
   look: 'original',
@@ -1662,7 +1693,8 @@ function renderAnalogFilmToCanvas(
   dateStr,
   grainCanvas,
   maxEdge = 760,
-  exifInfo = null
+  exifInfo = null,
+  minWidth = 0
 ) {
   if (!targetCanvas || !sourceImg) return;
   const ctx = targetCanvas.getContext('2d', { willReadFrequently: true });
@@ -1670,7 +1702,10 @@ function renderAnalogFilmToCanvas(
 
   const naturalW = sourceImg.naturalWidth || sourceImg.width || 900;
   const naturalH = sourceImg.naturalHeight || sourceImg.height || 1200;
-  const scale = Math.min(1, maxEdge / Math.max(naturalW, naturalH));
+  let scale = Math.min(1, maxEdge / Math.max(naturalW, naturalH));
+  if (minWidth > 0 && naturalW * scale < minWidth) {
+    scale = Math.min(maxEdge / Math.max(naturalW, naturalH), minWidth / naturalW);
+  }
   const imgW = Math.max(32, Math.round(naturalW * scale));
   const imgH = Math.max(32, Math.round(naturalH * scale));
 
@@ -1735,6 +1770,8 @@ function renderAnalogFilmToCanvas(
   const wCtx = workCanvas.getContext('2d', { willReadFrequently: true });
   if (!wCtx) return;
 
+  wCtx.imageSmoothingEnabled = true;
+  wCtx.imageSmoothingQuality = 'high';
   wCtx.drawImage(sourceImg, 0, 0, imgW, imgH);
 
   // Look-Rezept + Intensität + manuelle Adjust-Werte kombinieren
@@ -1929,7 +1966,9 @@ function renderAnalogFilmToCanvas(
     wCtx.restore();
   }
 
-  // Fertiges Bild in den Rahmen setzen
+  // Fertiges Bild in den Rahmen setzen (höchste Interpolationsqualität)
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(workCanvas, padLeft, padTop, imgW, imgH);
 
   // Zusätzliche authentische Rahmen-Details (Gallery EXIF / Polaroid / 35mm Film-Strip)
@@ -1949,8 +1988,9 @@ function renderAnalogFilmToCanvas(
     const line2Y = footerTop + padBottom * 0.67;
 
     const fontFamily = '"Inter", -apple-system, BlinkMacSystemFont, sans-serif';
+    const deviceLabel = (exifInfo?.deviceModel || 'iPhone Pro').trim() || 'iPhone Pro';
     const part1 = 'Shot on ';
-    const part2 = 'iPhone Pro';
+    const part2 = deviceLabel;
     const part3 = '  Framed';
 
     ctx.textBaseline = 'middle';
@@ -2047,7 +2087,7 @@ function renderAnalogFilmToCanvas(
 }
 
 // ================= ANALOG-FILM-EDITOR KOMPONENTE =================
-function AnalogFilmEditor({ photo, onClose, onSave }) {
+function AnalogFilmEditor({ photo, deviceModel, onUpdateDeviceModel, onClose, onSave }) {
   const [editState, setEditState] = useState(() => ({
     ...DEFAULT_EDITOR_STATE,
     ...(photo.editState || {}),
@@ -2059,18 +2099,23 @@ function AnalogFilmEditor({ photo, onClose, onSave }) {
   const [comparingOriginal, setComparingOriginal] = useState(false);
   const [actionToast, setActionToast] = useState(null);
   const [isProcessing, setIsProcessing] = useState(false);
+  const [showDevicePicker, setShowDevicePicker] = useState(false);
 
   const previewCanvasRef = useRef(null);
   const grainCanvasRef = useRef(null);
   const toastTimerRef = useRef(null);
 
   const dateStampStr = photo.dateStampStr || formatAnalogDate(new Date());
-  const photoExifInfo = photo.exifInfo || {
-    focalMm: 24,
-    aperture: 'f/1.8',
-    shutter: '1/125',
-    iso: 400,
-  };
+  const photoExifInfo = React.useMemo(
+    () => ({
+      focalMm: photo.exifInfo?.focalMm || 24,
+      aperture: photo.exifInfo?.aperture || 'f/1.8',
+      shutter: photo.exifInfo?.shutter || '1/125',
+      iso: photo.exifInfo?.iso || 400,
+      deviceModel: deviceModel || photo.exifInfo?.deviceModel || 'iPhone Pro',
+    }),
+    [photo.exifInfo, deviceModel]
+  );
 
   // Prozedurales Film-Grain-Canvas einmalig erzeugen
   useEffect(() => {
@@ -2134,49 +2179,58 @@ function AnalogFilmEditor({ photo, onClose, onSave }) {
       );
       nextThumbs[look.id] = workThumb.toDataURL('image/jpeg', 0.82);
     });
-
     setThumbnails(nextThumbs);
   }, [loadedImg, dateStampStr]);
 
-  // Live-Vorschau auf dem Haupt-HTML5-Canvas aktualisieren
+  // Live-Vorschau auf dem Haupt-HTML5-Canvas aktualisieren (mit Retina devicePixelRatio-Skalierung)
   useEffect(() => {
     if (!loadedImg || !previewCanvasRef.current) return;
     const stateToRender = comparingOriginal ? DEFAULT_EDITOR_STATE : editState;
+    const dpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 2, 3) : 2;
+    const retinaMaxEdge = Math.round(Math.min(1800, Math.max(960, 560 * dpr)));
+    const retinaMinWidth = stateToRender.frame === 'gallery-exif' ? Math.round(Math.min(1440, 420 * dpr)) : 0;
     renderAnalogFilmToCanvas(
       previewCanvasRef.current,
       loadedImg,
       stateToRender,
       dateStampStr,
       grainCanvasRef.current,
-      720,
-      photoExifInfo
+      retinaMaxEdge,
+      photoExifInfo,
+      retinaMinWidth
     );
   }, [loadedImg, editState, comparingOriginal, dateStampStr, photoExifInfo]);
 
-  // Hochauflösenden Export auf einem Offscreen-Canvas rendern
+  // Hochauflösenden Export auf einem Offscreen-Canvas rendern (mind. 2400px Breite bzw. volle native 4K-Auflösung)
   const renderHighResExport = useCallback(() => {
     if (!loadedImg) return null;
     const exportCanvas = document.createElement('canvas');
     const naturalMax = Math.max(loadedImg.naturalWidth || 0, loadedImg.naturalHeight || 0);
-    const maxRes = photo.isRaw
-      ? Math.max(2400, Math.min(3840, naturalMax || 3840))
-      : Math.max(1440, Math.min(3840, naturalMax || 2160));
+    const targetMaxEdge = Math.max(2400, Math.min(4096, naturalMax || 3840));
+    const minExportWidth = editState.frame === 'gallery-exif' ? 2400 : 0;
     renderAnalogFilmToCanvas(
       exportCanvas,
       loadedImg,
       editState,
       dateStampStr,
       grainCanvasRef.current,
-      maxRes,
-      photoExifInfo
+      targetMaxEdge,
+      photoExifInfo,
+      minExportWidth
     );
     return exportCanvas;
-  }, [loadedImg, editState, dateStampStr, photo.isRaw, photoExifInfo]);
+  }, [loadedImg, editState, dateStampStr, photoExifInfo]);
 
   // Tab-Dirty-Indikatoren (winziger gelber Punkt über dem Tab)
   const tabChanged = {
     looks: editState.look !== 'original',
-    adjust: ADJUST_CONTROLS.some((c) => editState[c.key] !== 0),
+    adjust:
+      editState.exposure !== 0 ||
+      editState.contrast !== 0 ||
+      editState.warmth !== 0 ||
+      editState.saturation !== 0 ||
+      editState.shadows !== 0 ||
+      editState.highlights !== 0,
     effects:
       editState.grain > 0 ||
       editState.lightLeak > 0 ||
@@ -2185,72 +2239,72 @@ function AnalogFilmEditor({ photo, onClose, onSave }) {
     frames: editState.frame !== 'none',
   };
 
-  // Look auswählen oder bei erneutem Tippen den Intensitäts-Slider öffnen
+  // Look auswählen oder bei erneutem Tippen Intensitäts-Slider ein-/ausblenden
   const handleLookClick = (lookId) => {
-    if (editState.look === lookId) {
-      if (lookId !== 'original') {
-        setShowLookIntensity((prev) => !prev);
-      }
+    triggerHaptic(10);
+    if (lookId === 'original') {
+      setEditState((prev) => ({ ...prev, look: 'original', lookIntensity: 100 }));
+      setShowLookIntensity(false);
       return;
     }
-    setEditState((prev) => ({
-      ...prev,
-      look: lookId,
-      lookIntensity: lookId === 'original' ? 100 : prev.lookIntensity || 100,
-    }));
-    if (lookId === 'original') {
+    if (editState.look === lookId) {
+      setShowLookIntensity((prev) => !prev);
+    } else {
+      setEditState((prev) => ({ ...prev, look: lookId }));
       setShowLookIntensity(false);
     }
   };
 
-  // Share (Web Share API) oder direkter PNG-Download
+  // Share (Web Share API) oder direkter PNG-Download in voller Auflösung
   const handleShareOrDownload = async () => {
     if (isProcessing || !loadedImg) return;
+    triggerHaptic(10);
     setIsProcessing(true);
     try {
       const exportCanvas = renderHighResExport();
       if (!exportCanvas) return;
 
-      const filename = `Framed_${photo.id}_${editState.look}.png`;
-      const blob = await new Promise((resolve) => exportCanvas.toBlob(resolve, 'image/png'));
+      const blob = await new Promise((resolve) =>
+        exportCanvas.toBlob(resolve, 'image/png')
+      );
+      if (!blob) return;
 
-      if (blob && typeof navigator !== 'undefined' && navigator.share) {
-        try {
-          const file = new File([blob], filename, { type: 'image/png' });
-          if (!navigator.canShare || navigator.canShare({ files: [file] })) {
+      const fileName = `Framed_${photo.id}_analog.png`;
+      if (
+        typeof navigator !== 'undefined' &&
+        typeof navigator.share === 'function' &&
+        typeof File !== 'undefined'
+      ) {
+        const shareFile = new File([blob], fileName, { type: 'image/png' });
+        if (!navigator.canShare || navigator.canShare({ files: [shareFile] })) {
+          try {
             await navigator.share({
+              files: [shareFile],
               title: 'Framed Analog Photo',
-              files: [file],
             });
             showToast('Shared');
-            setIsProcessing(false);
             return;
-          }
-        } catch (shareErr) {
-          if (shareErr?.name === 'AbortError') {
-            setIsProcessing(false);
-            return;
+          } catch (err) {
+            if (err?.name === 'AbortError') return;
           }
         }
       }
 
-      // Fallback: Direkter PNG-Download
-      const pngUrl = exportCanvas.toDataURL('image/png');
+      const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
-      link.href = pngUrl;
-      link.download = filename;
+      link.href = url;
+      link.download = fileName;
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
-      showToast('PNG Downloaded');
-    } catch {
-      showToast('Export failed');
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast('PNG downloaded');
     } finally {
       setIsProcessing(false);
     }
   };
 
-  // Bearbeitetes Bild in App-Galerie & localStorage speichern
+  // Bearbeitetes Bild in App-Galerie & localStorage speichern (verlustfreies PNG bzw. JPEG 0.98 in voller Auflösung)
   const handleSave = () => {
     if (isProcessing || !loadedImg) return;
     setIsProcessing(true);
@@ -2258,13 +2312,16 @@ function AnalogFilmEditor({ photo, onClose, onSave }) {
       const exportCanvas = renderHighResExport();
       if (!exportCanvas) return;
 
-      const mime = photo.isRaw ? 'image/png' : 'image/jpeg';
-      const exportedUrl = exportCanvas.toDataURL(mime, 0.96);
+      const usePng = photo.isRaw || editState.frame === 'gallery-exif';
+      const exportedUrl = usePng
+        ? exportCanvas.toDataURL('image/png')
+        : exportCanvas.toDataURL('image/jpeg', 0.98);
       onSave({
         ...photo,
         url: exportedUrl,
         originalUrl: photo.originalUrl || photo.url,
         editState: { ...editState },
+        exifInfo: { ...photoExifInfo },
         dateStampStr,
         isEdited: Object.values(tabChanged).some(Boolean),
         resolution: `${exportCanvas.width}×${exportCanvas.height}`,
@@ -2275,8 +2332,8 @@ function AnalogFilmEditor({ photo, onClose, onSave }) {
   };
 
   return (
-    <div className="absolute inset-0 z-[60] bg-black text-white flex flex-col select-none touch-none overflow-hidden">
-      {/* 1. Foto-Vorschau oben (zentriert auf HTML5-Canvas) */}
+    <div className="absolute inset-0 z-[60] bg-black text-white flex flex-col select-none touch-none overflow-hidden animate-editor-in">
+      {/* 1. Foto-Vorschau oben (zentriert auf Retina-HTML5-Canvas) */}
       <div className="relative flex-1 min-h-0 px-4 pt-4 pb-3 flex items-center justify-center overflow-hidden">
         <div
           onPointerDown={() => setComparingOriginal(true)}
@@ -2290,7 +2347,80 @@ function AnalogFilmEditor({ photo, onClose, onSave }) {
             className="max-w-full max-h-full w-auto h-auto object-contain rounded-[4px] shadow-[0_12px_40px_rgba(0,0,0,0.85)]"
             style={{ maxHeight: 'calc(100dvh - 300px)' }}
           />
+
+          {/* 1-Tap-Hotspot direkt auf dem weißen EXIF-Text im Gallery-EXIF-Rahmen */}
+          {editState.frame === 'gallery-exif' && !comparingOriginal && (
+            <button
+              type="button"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                triggerHaptic(10);
+                setShowDevicePicker((prev) => !prev);
+              }}
+              className="absolute bottom-0 inset-x-0 h-[15%] min-h-[28px] cursor-pointer flex items-end justify-end p-1.5 group focus:outline-none"
+              aria-label="Edit Device Model in EXIF"
+              title="Tap to edit device model"
+            >
+              <span className="px-1.5 py-0.5 rounded-full bg-black/10 text-[9px] font-medium text-black/45 group-hover:bg-black/20 group-hover:text-black/75 transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]">
+                Edit device
+              </span>
+            </button>
+          )}
         </div>
+
+        {/* 1-Tap Device Model Picker direkt über dem Editor */}
+        {showDevicePicker && (
+          <div
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
+            className="absolute bottom-4 left-4 right-4 z-30 rounded-2xl bg-[#1C1C1E]/95 backdrop-blur-md border border-white/15 p-3 shadow-2xl space-y-2.5 transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-semibold tracking-wide text-[#E8C547]">
+                EXIF Device Model
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowDevicePicker(false)}
+                className="w-6 h-6 rounded-full bg-white/10 flex items-center justify-center text-white/80 hover:text-white"
+                aria-label="Close device picker"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {DEVICE_MODEL_PRESETS.map((preset) => {
+                const isSelected = deviceModel === preset;
+                return (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => {
+                      triggerHaptic(10);
+                      onUpdateDeviceModel(preset);
+                    }}
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-medium transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                      isSelected
+                        ? 'bg-[#E8C547] text-black'
+                        : 'bg-white/10 text-white/85 hover:bg-white/15'
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                );
+              })}
+            </div>
+            <input
+              type="text"
+              value={deviceModel}
+              onChange={(e) => onUpdateDeviceModel(e.target.value)}
+              placeholder="Custom device name..."
+              maxLength={32}
+              className="w-full px-3 py-1.5 rounded-xl bg-black/60 border border-white/15 text-xs text-white placeholder-white/40 focus:outline-none focus:border-[#E8C547] select-text touch-auto"
+            />
+          </div>
+        )}
 
         {/* Vorher/Nachher-Hinweis beim Gedrückthalten */}
         {comparingOriginal && (
@@ -2322,7 +2452,7 @@ function AnalogFilmEditor({ photo, onClose, onSave }) {
               key={tab.id}
               type="button"
               onClick={() => setActiveTab(tab.id)}
-              className={`relative px-4 py-1.5 rounded-full text-[12px] font-medium transition-all ${
+              className={`relative px-4 py-1.5 rounded-full text-[12px] font-medium transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
                 isActive
                   ? 'bg-[#2C2C2E] text-white shadow-sm'
                   : 'text-[#8E8E93] hover:text-white/90'
@@ -3515,8 +3645,28 @@ export default function App() {
   const [sparkleAutoCrop, setSparkleAutoCrop] = useState(true);
   const [sparkleLocked, setSparkleLocked] = useState(false);
   const [recommendedZoom, setRecommendedZoom] = useState(1);
-  const [subjectLabel, setSubjectLabel] = useState('focal subject');
+  const [subjectLabel, setSubjectLabel] = useState('');
   const [exifMeta, setExifMeta] = useState({ shutter: '1/125', iso: 400 });
+
+  // Automatisch erkanntes Handy-Modell (dauerhaft in localStorage gespeichert & 1-Tap editierbar)
+  const [deviceModel, setDeviceModel] = useState(() => {
+    try {
+      const saved = localStorage.getItem(DEVICE_MODEL_STORAGE_KEY);
+      if (saved && saved.trim().length > 0) return saved.trim();
+    } catch {
+      // Fallback auf Auto-Erkennung
+    }
+    return detectDefaultDeviceModel();
+  });
+
+  const updateDeviceModel = useCallback((nextModel) => {
+    setDeviceModel(nextModel);
+    try {
+      localStorage.setItem(DEVICE_MODEL_STORAGE_KEY, nextModel);
+    } catch {
+      // Storage optional
+    }
+  }, []);
 
   // UI-Popovers & Modals
   const [openMenu, setOpenMenu] = useState(null); // null | 'aspect' | 'settings'
@@ -3923,6 +4073,7 @@ export default function App() {
     autoZoomAppliedRef.current = false;
     sparkleLockedRef.current = false;
     setSparkleLocked(false);
+    setSubjectLabel('');
     setSparkleMode(true);
     setSparklePhase('scanning');
     setStatusMessage('Reading light & composition...');
@@ -3971,8 +4122,8 @@ export default function App() {
       setExifMeta({ shutter, iso });
     };
 
-    // Lautloser lokaler Fallback (64×85px Heuristik)
-    const runLocalFallback = () => {
+    // Lokaler Fallback (64×85px Heuristik) — zeigt echten API-Grund kurz an und rendert KEIN Fake-Label
+    const runLocalFallback = (fallbackReason = '') => {
       if (reqId !== scanRequestIdRef.current) return;
 
       const executeLocal = () => {
@@ -3981,6 +4132,20 @@ export default function App() {
 
         const sourceEl = getActiveSourceEl();
         const ctx = getAnalysisContext();
+
+        // Im lokalen Fallback kein generisches Fake-Label einblenden
+        setSubjectLabel('');
+
+        if (fallbackReason) {
+          setStatusMessage(fallbackReason);
+          sparkleStatusDebounceRef.current = {
+            pendingText: fallbackReason,
+            pendingLocked: false,
+            since: performance.now(),
+            committedText: fallbackReason,
+          };
+          aiTipHoldUntilRef.current = performance.now() + 2600;
+        }
 
         if (
           sourceEl &&
@@ -4009,15 +4174,6 @@ export default function App() {
             Math.min(5.0, Math.max(0.5, result.box.width < 0.56 ? 0.88 / result.box.width : zoomValue)).toFixed(1)
           );
           setRecommendedZoom(fallbackRecZoom);
-          setSubjectLabel(
-            isDemoMode
-              ? facingMode === 'user'
-                ? 'portrait silhouette'
-                : demoScene === 'modernist'
-                  ? 'architectural facade'
-                  : 'coastal stone arch'
-              : 'main focal subject'
-          );
 
           if (isAutoPro) {
             const avgLum = result.avgLum;
@@ -4034,7 +4190,6 @@ export default function App() {
           targetBoxRef.current = { ...fallbackBox };
           currentBoxRef.current = { ...fallbackBox };
           setRecommendedZoom(zoomValue >= 1 ? zoomValue : 1);
-          setSubjectLabel('main focal subject');
           setSparklePhase('tracking');
         }
       };
@@ -4057,7 +4212,7 @@ export default function App() {
     );
 
     if (!snapshot) {
-      runLocalFallback();
+      runLocalFallback('Lokaler Fallback – kein Videobild verfügbar');
       return;
     }
 
@@ -4074,8 +4229,20 @@ export default function App() {
       }),
       signal: controller.signal,
     })
-      .then((res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      .then(async (res) => {
+        if (!res.ok) {
+          let errReason = `API-Fallback – Fehler ${res.status}`;
+          if (res.status === 503) {
+            errReason = 'API-Fallback – prüfe GEMINI_API_KEY';
+          } else if (res.status === 404) {
+            errReason = 'API-Fallback – /api/scan nicht gefunden';
+          } else if (res.status === 502) {
+            errReason = 'API-Fallback – Gemini Vision Fehler (502)';
+          }
+          const err = new Error(errReason);
+          err.userReason = errReason;
+          throw err;
+        }
         return res.json();
       })
       .then((payload) => {
@@ -4085,7 +4252,7 @@ export default function App() {
 
         const aiBox = sanitizeVisionBox(payload);
         if (!aiBox) {
-          runLocalFallback();
+          runLocalFallback('API-Fallback – ungültige Koordinaten');
           return;
         }
 
@@ -4095,13 +4262,13 @@ export default function App() {
         const aiLabel =
           typeof payload.subjectLabel === 'string' && payload.subjectLabel.trim().length > 0
             ? payload.subjectLabel.trim().toLowerCase()
-            : 'focal subject';
+            : '';
         const aiTip =
           typeof payload.tip === 'string' && payload.tip.trim().length > 0
             ? payload.tip.trim()
             : null;
 
-        // Exakte Vision-Box & subjectLabel direkt an das Live-Tracking übergeben
+        // Exakte Vision-Box & konkretes subjectLabel direkt an das Live-Tracking übergeben
         targetBoxRef.current = { ...aiBox };
         const pad = 0.04;
         currentBoxRef.current = {
@@ -4130,12 +4297,16 @@ export default function App() {
         triggerHaptic(10);
         setSparklePhase('tracking');
       })
-      .catch(() => {
+      .catch((err) => {
         clearTimeout(fetchTimeout);
         if (reqId !== scanRequestIdRef.current) return;
         scanAbortRef.current = null;
-        // Lautlos auf die lokale Scan-Heuristik zurückfallen
-        runLocalFallback();
+        const reason =
+          err?.userReason ||
+          (err?.name === 'AbortError'
+            ? 'API-Fallback – Zeitüberschreitung'
+            : 'API-Fallback – /api/scan nicht erreichbar');
+        runLocalFallback(reason);
       });
   }, [
     activeDigitalZoom,
@@ -4416,7 +4587,7 @@ export default function App() {
       const isManipulating =
         frameInteractionRef.current.mode !== 'none' &&
         frameInteractionRef.current.mode !== 'pending';
-      const lerp = isManipulating ? 0.55 : 0.16;
+      const lerp = isManipulating ? 0.45 : 0.11;
 
       const dx = target.x - current.x;
       const dy = target.y - current.y;
@@ -4747,6 +4918,7 @@ export default function App() {
         aperture: 'f/1.8',
         shutter: activeShutterLabel,
         iso: effectiveIso,
+        deviceModel,
       },
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     };
@@ -4773,6 +4945,7 @@ export default function App() {
     currentIso,
     currentShutter,
     currentZoomLabel,
+    deviceModel,
     evIndex,
     exifMeta,
     facingMode,
@@ -5074,7 +5247,7 @@ export default function App() {
         ).toFixed(1)
       );
       setRecommendedZoom(nextRecZoom);
-      setSubjectLabel('custom frame');
+      setSubjectLabel('');
       autoZoomAppliedRef.current = false;
 
       anchorTemplateFromBox(finalBox);
@@ -5189,6 +5362,13 @@ export default function App() {
         }
         .animate-focus {
           animation: focusPulse 1.2s ease-out forwards;
+        }
+        @keyframes editorSlideIn {
+          0% { opacity: 0; transform: translate3d(0, 18px, 0) scale(0.985); }
+          100% { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+        }
+        .animate-editor-in {
+          animation: editorSlideIn 300ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
         }
         .no-scrollbar::-webkit-scrollbar {
           display: none;
@@ -5378,34 +5558,32 @@ export default function App() {
 
               <div className="h-px bg-white/10 my-1" />
 
-              {/* RAW-Badge Toggle (speichert unkomprimiertes Max-Res PNG) */}
               <button
                 type="button"
                 onClick={() => {
-                  const next = !isRaw;
-                  setIsRaw(next);
-                  setStatusMessage(next ? 'RAW enabled (Max-Res PNG)' : 'RAW disabled (Standard JPG)');
+                  setIsRaw((prev) => {
+                    const next = !prev;
+                    setStatusMessage(next ? 'RAW PNG enabled (max resolution)' : 'RAW PNG disabled');
+                    return next;
+                  });
                 }}
-                className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium text-white/90 hover:bg-white/5 transition-colors"
+                className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium text-white/90 hover:bg-white/5"
               >
-                <span className="flex flex-col items-start">
-                  <span className="tracking-wider text-[11px] font-semibold">RAW</span>
-                  <span className="text-[9px] text-[#8E8E93] font-normal">Max PNG</span>
-                </span>
+                <span className="tracking-widest uppercase text-[10px]">RAW PNG</span>
                 <span
-                  className={`w-7 h-4 rounded-full p-0.5 flex items-center transition-colors ${
+                  className={`w-8 h-4 rounded-full p-0.5 flex items-center transition-colors ${
                     isRaw ? 'bg-[#E8C547] justify-end' : 'bg-white/20 justify-start'
                   }`}
                 >
-                  <span className="w-3 h-3 rounded-full bg-black shadow-sm" />
+                  <span className="w-3 h-3 rounded-full bg-black" />
                 </span>
               </button>
             </div>
           )}
 
-          {/* Popover: Settings (...) */}
+          {/* Dropdown: Settings (...) */}
           {openMenu === 'settings' && (
-            <div className="absolute top-12 right-4 z-40 w-56 rounded-2xl bg-[#1C1C1E]/90 backdrop-blur-md border border-white/10 p-2 shadow-2xl space-y-1">
+            <div className="absolute top-12 right-4 z-40 w-56 rounded-2xl bg-[#1C1C1E]/92 backdrop-blur-md border border-white/10 p-1.5 shadow-2xl">
               <button
                 type="button"
                 onClick={() => setShowGrid((prev) => !prev)}
@@ -5413,7 +5591,7 @@ export default function App() {
               >
                 <span className="flex items-center gap-2">
                   <Grid3x3 className="w-3.5 h-3.5 text-[#8E8E93]" />
-                  3×3 Rule of Thirds
+                  3×3 Grid
                 </span>
                 <span className={showGrid ? 'text-[#E8C547] font-medium' : 'text-[#8E8E93]'}>
                   {showGrid ? 'ON' : 'OFF'}
@@ -5422,86 +5600,55 @@ export default function App() {
 
               <button
                 type="button"
-                onClick={() => setIsRaw((prev) => !prev)}
+                onClick={cycleTimer}
                 className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs text-white/90 hover:bg-white/5"
               >
-                <span>RAW Format (Max PNG)</span>
-                <span className={isRaw ? 'text-[#E8C547] font-medium' : 'text-[#8E8E93]'}>
-                  {isRaw ? 'ON' : 'OFF'}
+                <span className="flex items-center gap-2">
+                  <Timer className="w-3.5 h-3.5 text-[#8E8E93]" />
+                  Self-Timer
+                </span>
+                <span className={timerSeconds > 0 ? 'text-[#E8C547] font-medium' : 'text-[#8E8E93]'}>
+                  {timerSeconds === 0 ? 'OFF' : `${timerSeconds}s`}
                 </span>
               </button>
 
-              {/* Kontrast & Wärme Feinabstimmung */}
-              <div className="px-3 py-1.5 space-y-2">
-                <div className="flex items-center justify-between text-[11px]">
-                  <span className="flex items-center gap-1.5 text-[#8E8E93]">
-                    <SlidersHorizontal className="w-3 h-3" />
-                    Tone
+              <div className="h-px bg-white/10 my-1" />
+
+              {/* EXIF Gerätename (1-Tap Presets + Freitext, dauerhaft in localStorage) */}
+              <div className="px-3 py-2 space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] text-[#8E8E93]">
+                  <span>EXIF Device</span>
+                  <span className="text-[10px] text-[#E8C547] truncate max-w-[100px]">
+                    {deviceModel}
                   </span>
-                  {(contrast !== 0 || warmth !== 0) && (
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {DEVICE_MODEL_PRESETS.map((preset) => (
                     <button
+                      key={preset}
                       type="button"
                       onClick={() => {
-                        setContrast(0);
-                        setWarmth(0);
+                        triggerHaptic(10);
+                        updateDeviceModel(preset);
                       }}
-                      className="flex items-center gap-1 text-[10px] text-[#E8C547]"
-                    >
-                      <RotateCcw className="w-2.5 h-2.5" />
-                      Reset
-                    </button>
-                  )}
-                </div>
-                <div className="space-y-0.5">
-                  <div className="flex justify-between text-[10px] text-[#8E8E93]">
-                    <span>Contrast</span>
-                    <span className="font-mono text-white/80">{contrast}</span>
-                  </div>
-                  <input
-                    type="range"
-                    min="-50"
-                    max="50"
-                    step="1"
-                    value={contrast}
-                    onChange={(e) => setContrast(parseInt(e.target.value, 10))}
-                    className="w-full accent-[#E8C547] h-1 bg-white/15 rounded-lg appearance-none cursor-pointer"
-                  />
-                </div>
-                <div className="space-y-0.5">
-                  <div className="flex justify-between text-[10px] text-[#8E8E93]">
-                    <span>Warmth</span>
-                    <span className="font-mono text-white/80">{warmth}</span>
-                  </div>
-                  <input
-                    type="range"
-                    min="-50"
-                    max="50"
-                    step="1"
-                    value={warmth}
-                    onChange={(e) => setWarmth(parseInt(e.target.value, 10))}
-                    className="w-full accent-[#E8C547] h-1 bg-white/15 rounded-lg appearance-none cursor-pointer"
-                  />
-                </div>
-              </div>
-
-              <div className="px-3 py-2">
-                <div className="text-[11px] text-[#8E8E93] mb-1.5">Timer</div>
-                <div className="grid grid-cols-3 gap-1">
-                  {[0, 3, 10].map((sec) => (
-                    <button
-                      key={sec}
-                      type="button"
-                      onClick={() => setTimerSeconds(sec)}
-                      className={`py-1 rounded-lg text-[11px] font-medium transition-colors ${
-                        timerSeconds === sec
+                      className={`px-2 py-0.5 rounded-full text-[9.5px] font-medium transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                        deviceModel === preset
                           ? 'bg-[#E8C547] text-black'
-                          : 'bg-white/5 text-white/80 hover:bg-white/10'
+                          : 'bg-white/10 text-white/80 hover:bg-white/15'
                       }`}
                     >
-                      {sec === 0 ? 'Off' : `${sec}s`}
+                      {preset}
                     </button>
                   ))}
                 </div>
+                <input
+                  type="text"
+                  value={deviceModel}
+                  onChange={(e) => updateDeviceModel(e.target.value)}
+                  placeholder="Custom model..."
+                  maxLength={32}
+                  className="w-full px-2.5 py-1 rounded-lg bg-black/50 border border-white/15 text-[11px] text-white placeholder-white/40 focus:outline-none focus:border-[#E8C547] select-text touch-auto"
+                />
               </div>
 
               <div className="h-px bg-white/10 my-1" />
@@ -5594,7 +5741,7 @@ export default function App() {
                   filter: getFilterString(),
                   transform: `${facingMode === 'user' ? 'scaleX(-1) ' : ''}scale(${activeDigitalZoom.toFixed(4)}) translate3d(0, 0, 0)`,
                 }}
-                className="w-full h-full object-cover pointer-events-none will-change-transform transition-transform duration-200 ease-out"
+                className="w-full h-full object-cover pointer-events-none will-change-transform transition-transform duration-300 ease-out"
               />
             )}
 
@@ -5743,7 +5890,7 @@ export default function App() {
                       </svg>
                     </button>
 
-                    {/* Opacity-Slider Toggle */}
+                    {/* Opacity Slider Toggle */}
                     <button
                       type="button"
                       onClick={() => setShowPoseOpacitySlider((prev) => !prev)}
@@ -5753,28 +5900,27 @@ export default function App() {
                           : 'text-white/85 hover:bg-white/10'
                       }`}
                       aria-label="Pose Opacity"
-                      title="Pose Opacity"
+                      title="Opacity"
                     >
-                      <SlidersHorizontal className="w-3 h-3" />
+                      <SlidersHorizontal className="w-3 h-3" strokeWidth={2} />
                     </button>
 
-                    {/* Pose entfernen */}
+                    {/* Pose schließen */}
                     <button
                       type="button"
                       onClick={handleClearPose}
                       className="w-6 h-6 rounded-full flex items-center justify-center text-white/75 hover:text-white hover:bg-white/10 transition-colors"
                       aria-label="Clear Pose"
+                      title="Clear Pose"
                     >
-                      <X className="w-3 h-3" />
+                      <X className="w-3 h-3" strokeWidth={2.2} />
                     </button>
                   </div>
 
                   {/* Ausklappbarer Opacity-Slider */}
                   {showPoseOpacitySlider && (
-                    <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#1C1C1E]/95 border border-white/10 touch-auto">
-                      <span className="text-[10px] font-mono text-[#8E8E93]">
-                        {Math.round(poseOpacity * 100)}%
-                      </span>
+                    <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#1C1C1E]/92 border border-white/10">
+                      <span className="text-[10px] text-[#8E8E93]">Opacity</span>
                       <input
                         type="range"
                         min="0.2"
@@ -5782,53 +5928,20 @@ export default function App() {
                         step="0.05"
                         value={poseOpacity}
                         onChange={(e) => setPoseOpacity(parseFloat(e.target.value))}
-                        className="w-24 accent-[#E8C547] h-1 bg-white/20 rounded-lg appearance-none cursor-pointer touch-auto"
-                        aria-label="Pose Overlay Opacity"
+                        className="w-20 accent-[#E8C547] h-1 bg-white/20 rounded-lg appearance-none cursor-pointer touch-auto"
                       />
+                      <span className="font-mono text-[10px] text-[#E8C547] w-7 text-right">
+                        {Math.round(poseOpacity * 100)}%
+                      </span>
                     </div>
                   )}
                 </div>
               </>
             )}
 
-            {/* Horizont-Wasserwaage (aktiv bei Pro Controls oder über den Top-Bar-Strich, solange Sparkle nicht seine eigene Level-Linie zeigt) */}
-            {(proControlsOpen || showHorizonLevel) && !(sparkleMode && sparklePhase === 'tracking') && (
+            {/* Horizont-Wasserwaage (wenn Pro Controls oder Top-Bar Level aktiv sind) */}
+            {(proControlsOpen || showHorizonLevel) && !sparkleMode && (
               <HorizonLevel angle={horizonAngle} />
-            )}
-
-            {/* Sparkle-Modus: Top HUD (EXIF Metadaten, Rescan & Crop Toggle) */}
-            {sparkleMode && (
-              <div
-                onClick={(e) => e.stopPropagation()}
-                onPointerDown={(e) => e.stopPropagation()}
-                className="absolute top-3 left-3 right-3 z-25 flex items-center justify-between pointer-events-auto"
-              >
-                <div className="px-2.5 py-1 rounded-full bg-[#1C1C1E]/88 border border-white/10 font-mono text-[11px] tracking-wider text-white/85">
-                  {exifMeta.shutter}&nbsp;&nbsp;ISO {exifMeta.iso}
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={runSparkleScan}
-                    className="flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#1C1C1E]/88 border border-[#E8C547]/40 text-[10px] font-semibold tracking-wide text-[#E8C547] active:scale-95 transition-transform"
-                    title="Rescan composition"
-                  >
-                    <Sparkles className="w-2.5 h-2.5" strokeWidth={2.2} />
-                    <span>Rescan</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSparkleAutoCrop((prev) => !prev)}
-                    className={`px-2.5 py-1 rounded-full bg-[#1C1C1E]/88 border text-[10px] font-semibold tracking-wide transition-colors ${
-                      sparkleAutoCrop
-                        ? 'border-[#E8C547]/60 text-[#E8C547]'
-                        : 'border-white/10 text-[#8E8E93]'
-                    }`}
-                  >
-                    Crop: {sparkleAutoCrop ? 'ON' : 'OFF'}
-                  </button>
-                </div>
-              </div>
             )}
 
             {/* Demo-Indikator Pill (nur wenn Sparkle-HUD nicht oben links liegt) */}
@@ -5944,8 +6057,9 @@ export default function App() {
                         x2="17"
                         y2="10"
                         stroke={sparkleLocked ? '#34C759' : '#E8C547'}
-                        strokeWidth="1.65"
+                        strokeWidth="1.75"
                         strokeLinecap="round"
+                        className="transition-colors duration-300"
                       />
                       <line
                         x1="10"
@@ -5953,38 +6067,39 @@ export default function App() {
                         x2="10"
                         y2="17"
                         stroke={sparkleLocked ? '#34C759' : '#E8C547'}
-                        strokeWidth="1.65"
+                        strokeWidth="1.75"
                         strokeLinecap="round"
+                        className="transition-colors duration-300"
                       />
                     </svg>
                   </div>
                 </div>
 
-                {/* Grüner Lock-In-Indikator direkt auf dem Motiv: grüner Punkt vor dem Objekt-Label ("• orange lifebuoy ring") */}
+                {/* Grüner Lock-In-Indikator direkt auf dem Motiv (nur wenn echtes subjectLabel vorhanden) */}
                 <div
                   ref={lockedLabelRef}
-                  className={`absolute top-0 left-0 pointer-events-none will-change-transform transition-opacity duration-300 ${
-                    sparkleLocked ? 'opacity-100' : 'opacity-0'
+                  className={`absolute top-0 left-0 pointer-events-none will-change-transform transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                    sparkleLocked && subjectLabel ? 'opacity-100 scale-100' : 'opacity-0 scale-95'
                   }`}
                 >
-                  <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/55 border border-[#34C759]/45 whitespace-nowrap">
-                    <span className="w-2 h-2 rounded-full bg-[#34C759] shadow-[0_0_8px_rgba(52,199,89,0.95)] shrink-0" />
-                    <span className="text-[11px] font-medium text-[#34C759] leading-none">
-                      {subjectLabel}
-                    </span>
-                  </div>
+                  {subjectLabel && (
+                    <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/55 border border-[#34C759]/45 whitespace-nowrap">
+                      <span className="w-2 h-2 rounded-full bg-[#34C759] shadow-[0_0_8px_rgba(52,199,89,0.95)] shrink-0" />
+                      <span className="text-[11px] font-medium text-[#34C759] leading-none">
+                        {subjectLabel}
+                      </span>
+                    </div>
+                  )}
                 </div>
 
-                {/* Gelber getrackter & manuell anpassbarer Rahmen — blendet sich im grünen Lock-In sanft aus */}
+                {/* Kompositions-Rahmen: bleibt im Lock-In sichtbar und morpht sanft von Gelb (#E8C547) auf leuchtendes Grün (#34C759) */}
                 <div
                   ref={frameRef}
-                  onPointerDown={(e) => {
-                    if (!sparkleLocked) startFrameManipulation(e, 'move');
-                  }}
-                  className={`absolute top-0 left-0 border-2 border-[#E8C547] rounded-xl shadow-[0_0_16px_rgba(232,197,71,0.35)] will-change-transform transition-opacity duration-300 ${
+                  onPointerDown={(e) => startFrameManipulation(e, 'move')}
+                  className={`absolute top-0 left-0 border-2 rounded-xl will-change-transform pointer-events-auto cursor-move transition-[border-color,box-shadow] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
                     sparkleLocked
-                      ? 'opacity-0 pointer-events-none'
-                      : 'opacity-100 pointer-events-auto cursor-move'
+                      ? 'border-[#34C759] shadow-[0_0_24px_rgba(52,199,89,0.55),inset_0_0_12px_rgba(52,199,89,0.18)]'
+                      : 'border-[#E8C547] shadow-[0_0_16px_rgba(232,197,71,0.35)]'
                   }`}
                 >
                   {/* 4 interaktive Ecken zum Skalieren ("Dein Rahmen") */}
@@ -5994,7 +6109,11 @@ export default function App() {
                     aria-label="Resize top-left corner"
                     className="absolute -top-3 -left-3 w-8 h-8 flex items-center justify-center cursor-nwse-resize touch-none"
                   >
-                    <span className="w-3.5 h-3.5 border-t-2 border-l-2 border-white/95 rounded-tl-md" />
+                    <span
+                      className={`w-3.5 h-3.5 border-t-2 border-l-2 rounded-tl-md transition-colors duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                        sparkleLocked ? 'border-[#34C759]' : 'border-white/95'
+                      }`}
+                    />
                   </button>
                   <button
                     type="button"
@@ -6002,7 +6121,11 @@ export default function App() {
                     aria-label="Resize top-right corner"
                     className="absolute -top-3 -right-3 w-8 h-8 flex items-center justify-center cursor-nesw-resize touch-none"
                   >
-                    <span className="w-3.5 h-3.5 border-t-2 border-r-2 border-white/95 rounded-tr-md" />
+                    <span
+                      className={`w-3.5 h-3.5 border-t-2 border-r-2 rounded-tr-md transition-colors duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                        sparkleLocked ? 'border-[#34C759]' : 'border-white/95'
+                      }`}
+                    />
                   </button>
                   <button
                     type="button"
@@ -6010,7 +6133,11 @@ export default function App() {
                     aria-label="Resize bottom-left corner"
                     className="absolute -bottom-3 -left-3 w-8 h-8 flex items-center justify-center cursor-nesw-resize touch-none"
                   >
-                    <span className="w-3.5 h-3.5 border-b-2 border-l-2 border-white/95 rounded-bl-md" />
+                    <span
+                      className={`w-3.5 h-3.5 border-b-2 border-l-2 rounded-bl-md transition-colors duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                        sparkleLocked ? 'border-[#34C759]' : 'border-white/95'
+                      }`}
+                    />
                   </button>
                   <button
                     type="button"
@@ -6018,15 +6145,21 @@ export default function App() {
                     aria-label="Resize bottom-right corner"
                     className="absolute -bottom-3 -right-3 w-8 h-8 flex items-center justify-center cursor-nwse-resize touch-none"
                   >
-                    <span className="w-3.5 h-3.5 border-b-2 border-r-2 border-white/95 rounded-br-md" />
+                    <span
+                      className={`w-3.5 h-3.5 border-b-2 border-r-2 rounded-br-md transition-colors duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                        sparkleLocked ? 'border-[#34C759]' : 'border-white/95'
+                      }`}
+                    />
                   </button>
 
-                  {/* Direkt unter dem gelben Rahmen: KI subjectLabel in 11px Gelb (#E8C547) */}
-                  <div className="absolute left-1/2 -translate-x-1/2 -bottom-5 pointer-events-none whitespace-nowrap">
-                    <span className="text-[11px] font-medium text-[#E8C547] drop-shadow-[0_1px_4px_rgba(0,0,0,0.9)]">
-                      {subjectLabel}
-                    </span>
-                  </div>
+                  {/* Direkt unter dem gelben Rahmen: echtes KI-subjectLabel (nur im Scan-Zustand & wenn nicht leer) */}
+                  {subjectLabel && !sparkleLocked && (
+                    <div className="absolute left-1/2 -translate-x-1/2 -bottom-5 pointer-events-none whitespace-nowrap">
+                      <span className="text-[11px] font-medium text-[#E8C547] drop-shadow-[0_1px_4px_rgba(0,0,0,0.9)]">
+                        {subjectLabel}
+                      </span>
+                    </div>
+                  )}
                 </div>
               </div>
             )}
@@ -6227,7 +6360,7 @@ export default function App() {
                         setZoomValue(presetVal);
                       }
                     }}
-                    className={`w-9 h-9 rounded-full bg-[#1C1C1E]/90 border flex items-center justify-center text-[11px] font-medium transition-all duration-200 active:scale-95 ${
+                    className={`w-9 h-9 rounded-full bg-[#1C1C1E]/90 border flex items-center justify-center text-[11px] font-medium transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-95 ${
                       isActive
                         ? 'border-[#E8C547]/55 text-[#E8C547] font-semibold bg-[#242426]'
                         : 'border-white/10 text-white/80 hover:text-white'
@@ -6286,15 +6419,15 @@ export default function App() {
               </button>
             </div>
 
-            {/* Mitte: Großer weißer runder Auslöser (68px) — leuchtet im Lock-In grün/golden */}
+            {/* Mitte: Großer weißer runder Auslöser (68px) — leuchtet im Lock-In grün */}
             <div className="flex justify-center">
               <button
                 type="button"
                 onClick={handleShutter}
                 disabled={countdown !== null}
-                className={`w-[68px] h-[68px] rounded-full border-[3px] p-[3px] flex items-center justify-center active:scale-95 transition-all duration-300 disabled:opacity-60 ${
+                className={`w-[68px] h-[68px] rounded-full border-[3px] p-[3px] flex items-center justify-center active:scale-95 transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] disabled:opacity-60 ${
                   sparkleMode && sparkleLocked
-                    ? 'border-[#34C759] ring-2 ring-[#34C759]/60 ring-offset-2 ring-offset-black'
+                    ? 'border-[#34C759] ring-2 ring-[#34C759]/60 ring-offset-2 ring-offset-black shadow-[0_0_22px_rgba(52,199,89,0.45)]'
                     : 'border-white'
                 }`}
                 aria-label="Take Photo"
@@ -6353,7 +6486,7 @@ export default function App() {
           {/* Helles Editorial Bottom-Sheet */}
           <div
             onClick={(e) => e.stopPropagation()}
-            className={`absolute inset-x-0 bottom-0 h-[84%] bg-[#F7F7F7] text-[#111111] rounded-t-3xl shadow-[0_-12px_40px_rgba(0,0,0,0.45)] flex flex-col overflow-hidden touch-auto transition-transform duration-300 ease-out ${
+            className={`absolute inset-x-0 bottom-0 h-[84%] bg-[#F7F7F7] text-[#111111] rounded-t-3xl shadow-[0_-12px_40px_rgba(0,0,0,0.45)] flex flex-col overflow-hidden touch-auto transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
               poseModalOpen ? 'translate-y-0' : 'translate-y-full'
             }`}
           >
@@ -6516,6 +6649,8 @@ export default function App() {
         {editingPhoto && (
           <AnalogFilmEditor
             photo={editingPhoto}
+            deviceModel={deviceModel}
+            onUpdateDeviceModel={updateDeviceModel}
             onClose={() => setEditingPhoto(null)}
             onSave={handleSaveEditedPhoto}
           />
