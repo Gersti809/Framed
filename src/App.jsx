@@ -2969,6 +2969,399 @@ function ContactSheetGallery({ photos, onClose, onSelectPhoto, onDeletePhoto, on
   );
 }
 
+// ================= SPARKLE "SCAN → LOCK → TRACK → GUIDE" ENGINE =================
+const ANALYSIS_W = 64;
+const ANALYSIS_H = 85;
+const TEMPLATE_SIZE = 16;
+
+// Zeichnet exakt den aktuell sichtbaren Sucher-Ausschnitt (inkl. object-cover, Zoom & Front-Spiegelung) auf das Offscreen-Canvas
+function drawViewfinderToAnalysisCanvas(ctx, w, h, sourceEl, aspectRatio, zoomScale, isFront) {
+  if (!ctx || !sourceEl) return false;
+  const srcW = sourceEl.videoWidth || sourceEl.width || 0;
+  const srcH = sourceEl.videoHeight || sourceEl.height || 0;
+  if (srcW <= 0 || srcH <= 0) return false;
+
+  const srcRatio = srcW / srcH;
+  let cropW = srcW;
+  let cropH = srcH;
+  if (srcRatio > aspectRatio) {
+    cropW = srcH * aspectRatio;
+  } else {
+    cropH = srcW / aspectRatio;
+  }
+
+  const safeZoom = Math.max(1, zoomScale || 1);
+  cropW /= safeZoom;
+  cropH /= safeZoom;
+  const sx = (srcW - cropW) / 2;
+  const sy = (srcH - cropH) / 2;
+
+  ctx.save();
+  ctx.clearRect(0, 0, w, h);
+  if (isFront) {
+    ctx.translate(w, 0);
+    ctx.scale(-1, 1);
+  }
+  ctx.drawImage(sourceEl, sx, sy, cropW, cropH, 0, 0, w, h);
+  ctx.restore();
+  return true;
+}
+
+// Erzeugt ein einzelnes, stark komprimiertes JPEG-Standbild (max. 512px Breite, Qualität 0.6) exakt im aktuellen Sucher-Ausschnitt
+function captureScanSnapshotJpeg(sourceEl, aspectRatio, zoomScale, isFront) {
+  if (!sourceEl) return null;
+  const srcW = sourceEl.videoWidth || sourceEl.width || 0;
+  const srcH = sourceEl.videoHeight || sourceEl.height || 0;
+  if (srcW <= 0 || srcH <= 0) return null;
+
+  const targetW = Math.min(512, srcW);
+  const targetH = Math.max(64, Math.round(targetW / Math.max(0.4, aspectRatio)));
+
+  const snapCanvas = document.createElement('canvas');
+  snapCanvas.width = targetW;
+  snapCanvas.height = targetH;
+  const snapCtx = snapCanvas.getContext('2d');
+  if (!snapCtx) return null;
+
+  const ok = drawViewfinderToAnalysisCanvas(
+    snapCtx,
+    targetW,
+    targetH,
+    sourceEl,
+    aspectRatio,
+    zoomScale,
+    isFront
+  );
+  if (!ok) return null;
+
+  return snapCanvas.toDataURL('image/jpeg', 0.6);
+}
+
+// Parst recommendedZoom aus der Vision-API (z. B. "2x", ".5x", 2) in einen numerischen Faktor
+function parseRecommendedZoom(rawZoom, boxWidth, currentZoomVal) {
+  if (typeof rawZoom === 'number' && Number.isFinite(rawZoom) && rawZoom > 0) {
+    return rawZoom;
+  }
+  if (typeof rawZoom === 'string') {
+    const cleaned = rawZoom.trim().toLowerCase().replace(/x$/, '');
+    const parsed = parseFloat(cleaned);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return parsed;
+    }
+  }
+  return boxWidth < 0.48 && currentZoomVal < 2 ? 2 : currentZoomVal >= 1 ? currentZoomVal : 1;
+}
+
+// Validiert und begrenzt normalisierte Koordinaten (0.0 bis 1.0) aus /api/scan
+function sanitizeVisionBox(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const rx = Number(raw.x);
+  const ry = Number(raw.y);
+  const rw = Number(raw.width);
+  const rh = Number(raw.height);
+  if (![rx, ry, rw, rh].every(Number.isFinite)) return null;
+
+  const width = Math.min(0.94, Math.max(0.18, rw));
+  const height = Math.min(0.94, Math.max(0.18, rh));
+  const x = Math.min(0.98 - width, Math.max(0.02, rx));
+  const y = Math.min(0.98 - height, Math.max(0.02, ry));
+  return { x, y, width, height };
+}
+
+// Extrahiert ein 16×16px Graustufen-Template als Tracking-Anker um (cx, cy) auf dem 64×85px Buffer
+function extractTemplate16x16(gray, w, h, cx, cy) {
+  const half = TEMPLATE_SIZE >> 1;
+  const clampedCx = Math.max(half, Math.min(w - half, Math.round(cx)));
+  const clampedCy = Math.max(half, Math.min(h - half, Math.round(cy)));
+  const data = new Float32Array(TEMPLATE_SIZE * TEMPLATE_SIZE);
+
+  let sum = 0;
+  let idx = 0;
+  for (let ty = 0; ty < TEMPLATE_SIZE; ty++) {
+    const py = clampedCy - half + ty;
+    const rowOff = py * w + (clampedCx - half);
+    for (let tx = 0; tx < TEMPLATE_SIZE; tx++) {
+      const v = gray[rowOff + tx];
+      data[idx++] = v;
+      sum += v;
+    }
+  }
+  const mean = sum / data.length;
+  let varianceSum = 0;
+  for (let i = 0; i < data.length; i++) {
+    const d = data[i] - mean;
+    varianceSum += d * d;
+  }
+  const std = Math.sqrt(varianceSum / data.length);
+
+  return { data, mean, std, cx: clampedCx, cy: clampedCy };
+}
+
+// Einmaliger Scan (64×85px): sucht stärkste Motiv-Konzentration aus Kanten-Dichte, lokalem Kontrast & Farbsättigung (leicht bevorzugt nahe Drittelregel)
+function analyzeSingleFrameComposition(ctx, w, h, currentZoomVal) {
+  const { data } = ctx.getImageData(0, 0, w, h);
+  const totalPixels = w * h;
+  const gray = new Float32Array(totalPixels);
+  const sat = new Float32Array(totalPixels);
+  let lumSum = 0;
+
+  for (let i = 0; i < totalPixels; i++) {
+    const p = i * 4;
+    const r = data[p];
+    const g = data[p + 1];
+    const b = data[p + 2];
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    gray[i] = lum;
+    lumSum += lum;
+
+    const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
+    const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
+    sat[i] = maxC > 8 ? ((maxC - minC) / maxC) * 255 : 0;
+  }
+
+  const avgLum = lumSum / totalPixels;
+
+  // 8×10 Raster für Motiv-Dichte (Kanten + Kontrast + Farbsättigung + sanfte Drittelregel-Gewichtung)
+  const cols = 8;
+  const rows = 10;
+  const cellW = w / cols;
+  const cellH = h / rows;
+  const scores = new Float32Array(cols * rows);
+  const thirdsPoints = [
+    [1 / 3, 1 / 3],
+    [2 / 3, 1 / 3],
+    [1 / 3, 2 / 3],
+    [2 / 3, 2 / 3],
+  ];
+
+  let maxScore = 0;
+
+  for (let gy = 0; gy < rows; gy++) {
+    for (let gx = 0; gx < cols; gx++) {
+      const x0 = Math.max(1, Math.floor(gx * cellW));
+      const x1 = Math.min(w - 1, Math.floor((gx + 1) * cellW));
+      const y0 = Math.max(1, Math.floor(gy * cellH));
+      const y1 = Math.min(h - 1, Math.floor((gy + 1) * cellH));
+      const count = Math.max(1, (x1 - x0) * (y1 - y0));
+
+      let edgeSum = 0;
+      let cellLumSum = 0;
+      let satSum = 0;
+
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          const idx = y * w + x;
+          const sx =
+            -gray[idx - w - 1] + gray[idx - w + 1] -
+            2 * gray[idx - 1] + 2 * gray[idx + 1] -
+            gray[idx + w - 1] + gray[idx + w + 1];
+          const sy =
+            -gray[idx - w - 1] - 2 * gray[idx - w] - gray[idx - w + 1] +
+            gray[idx + w - 1] + 2 * gray[idx + w] + gray[idx + w + 1];
+          edgeSum += Math.min(255, Math.hypot(sx, sy) * 0.5);
+          cellLumSum += gray[idx];
+          satSum += sat[idx];
+        }
+      }
+
+      const cellMeanLum = cellLumSum / count;
+      let contrastSum = 0;
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          contrastSum += Math.abs(gray[y * w + x] - cellMeanLum);
+        }
+      }
+
+      const edgeDensity = edgeSum / count;
+      const localContrast = (contrastSum / count) * 2.1;
+      const colorSat = satSum / count;
+
+      // Leichte Bevorzugung nahe Drittelregel-Schnittpunkten
+      const nx = (gx + 0.5) / cols;
+      const ny = (gy + 0.5) / rows;
+      let minThirdsDist = Infinity;
+      for (let k = 0; k < thirdsPoints.length; k++) {
+        const d = Math.hypot(nx - thirdsPoints[k][0], ny - thirdsPoints[k][1]);
+        if (d < minThirdsDist) minThirdsDist = d;
+      }
+      const thirdsWeight = 0.78 + 0.34 * Math.exp(-(minThirdsDist * minThirdsDist) / 0.085);
+
+      // Rand-Artefakte leicht abschwächen
+      const edgeMarginWeight =
+        gx === 0 || gx === cols - 1 || gy === 0 || gy === rows - 1 ? 0.8 : 1.0;
+
+      const score =
+        (edgeDensity * 0.5 + localContrast * 0.3 + colorSat * 0.2) *
+        thirdsWeight *
+        edgeMarginWeight;
+      scores[gy * cols + gx] = score;
+      if (score > maxScore) maxScore = score;
+    }
+  }
+
+  // Stärkste Motiv-Cluster-Region & Ausdehnung bestimmen
+  const threshold = maxScore * 0.54;
+  let weightSum = 0;
+  let wx = 0;
+  let wy = 0;
+  let minGx = cols;
+  let maxGx = 0;
+  let minGy = rows;
+  let maxGy = 0;
+  let activeCount = 0;
+
+  for (let gy = 0; gy < rows; gy++) {
+    for (let gx = 0; gx < cols; gx++) {
+      const sc = scores[gy * cols + gx];
+      if (sc >= threshold && maxScore > 4) {
+        const nx = (gx + 0.5) / cols;
+        const ny = (gy + 0.5) / rows;
+        wx += nx * sc;
+        wy += ny * sc;
+        weightSum += sc;
+        activeCount++;
+        if (gx < minGx) minGx = gx;
+        if (gx > maxGx) maxGx = gx;
+        if (gy < minGy) minGy = gy;
+        if (gy > maxGy) maxGy = gy;
+      }
+    }
+  }
+
+  const cx = weightSum > 0 ? Math.min(0.8, Math.max(0.2, wx / weightSum)) : 0.5;
+  const cy = weightSum > 0 ? Math.min(0.8, Math.max(0.2, wy / weightSum)) : 0.5;
+
+  // Feste Rahmengröße im aktuellen Seitenverhältnis (w_norm === h_norm entspricht exakt dem Sucher-Verhältnis)
+  const spreadX = activeCount > 0 ? (maxGx - minGx + 1) / cols : 0.5;
+  const spreadY = activeCount > 0 ? (maxGy - minGy + 1) / rows : 0.5;
+  const rawSize = Math.max(spreadX, spreadY) * 0.92 + 0.18;
+  const boxSize = Math.min(0.72, Math.max(0.38, rawSize));
+
+  const x = Math.min(1 - boxSize - 0.04, Math.max(0.04, cx - boxSize / 2));
+  const y = Math.min(1 - boxSize - 0.04, Math.max(0.04, cy - boxSize / 2));
+
+  // Empfohlener Zoom-Faktor (z. B. 2x wenn Motiv klein im Bild ist, sonst 1x bzw. aktueller Zoom)
+  const recommendedZoom =
+    boxSize < 0.48 && currentZoomVal < 2 ? 2 : currentZoomVal >= 1 ? currentZoomVal : 1;
+
+  // 16×16px Tracking-Anker exakt in der Mitte des erkannten Motivs extrahieren
+  const template = extractTemplate16x16(
+    gray,
+    w,
+    h,
+    (x + boxSize / 2) * w,
+    (y + boxSize / 2) * h
+  );
+
+  return {
+    box: { x, y, width: boxSize, height: boxSize },
+    recommendedZoom,
+    template,
+    avgLum,
+  };
+}
+
+// Schnelles SAD (Sum of Absolute Differences) Template Matching in der Umgebung der letzten Position
+function matchTemplateSAD(gray, w, h, template, searchRadius = 12) {
+  const half = TEMPLATE_SIZE >> 1;
+  const tplData = template.data;
+  const tplMean = template.mean;
+  const n = tplData.length;
+
+  const minCx = Math.max(half, Math.round(template.cx - searchRadius));
+  const maxCx = Math.min(w - half, Math.round(template.cx + searchRadius));
+  const minCy = Math.max(half, Math.round(template.cy - searchRadius));
+  const maxCy = Math.min(h - half, Math.round(template.cy + searchRadius));
+
+  const evalCandidate = (candCx, candCy, stride) => {
+    let rawSad = 0;
+    let patchSum = 0;
+    let samples = 0;
+
+    for (let ty = 0; ty < TEMPLATE_SIZE; ty += stride) {
+      const rowOff = (candCy - half + ty) * w + (candCx - half);
+      const tplOff = ty * TEMPLATE_SIZE;
+      for (let tx = 0; tx < TEMPLATE_SIZE; tx += stride) {
+        const pv = gray[rowOff + tx];
+        const tv = tplData[tplOff + tx];
+        rawSad += Math.abs(pv - tv);
+        patchSum += pv;
+        samples++;
+      }
+    }
+
+    const avgRaw = rawSad / samples;
+    const patchMean = patchSum / samples;
+
+    // Leichte Helligkeits-Kompensation (Zero-Mean Anteil), damit Belichtungsschwankungen nicht irritieren
+    let zmSad = 0;
+    for (let ty = 0; ty < TEMPLATE_SIZE; ty += stride) {
+      const rowOff = (candCy - half + ty) * w + (candCx - half);
+      const tplOff = ty * TEMPLATE_SIZE;
+      for (let tx = 0; tx < TEMPLATE_SIZE; tx += stride) {
+        zmSad += Math.abs((gray[rowOff + tx] - patchMean) - (tplData[tplOff + tx] - tplMean));
+      }
+    }
+    const avgZm = zmSad / samples;
+    const dist = Math.hypot(candCx - template.cx, candCy - template.cy);
+
+    return {
+      score: avgRaw * 0.65 + avgZm * 0.35 + dist * 0.22,
+      avgDiff: avgRaw * 0.65 + avgZm * 0.35,
+    };
+  };
+
+  // Phase 1: Grobe Suche (Schrittweite 2px)
+  let bestCx = template.cx;
+  let bestCy = template.cy;
+  let bestScore = Infinity;
+
+  for (let cy = minCy; cy <= maxCy; cy += 2) {
+    for (let cx = minCx; cx <= maxCx; cx += 2) {
+      const { score } = evalCandidate(cx, cy, 2);
+      if (score < bestScore) {
+        bestScore = score;
+        bestCx = cx;
+        bestCy = cy;
+      }
+    }
+  }
+
+  // Phase 2: Feinsuche (±2px, exakte 16×16 SAD-Auswertung)
+  const fMinCx = Math.max(half, bestCx - 2);
+  const fMaxCx = Math.min(w - half, bestCx + 2);
+  const fMinCy = Math.max(half, bestCy - 2);
+  const fMaxCy = Math.min(h - half, bestCy + 2);
+
+  let finalCx = bestCx;
+  let finalCy = bestCy;
+  let finalScore = Infinity;
+  let finalDiff = Infinity;
+
+  for (let cy = fMinCy; cy <= fMaxCy; cy++) {
+    for (let cx = fMinCx; cx <= fMaxCx; cx++) {
+      const { score, avgDiff } = evalCandidate(cx, cy, 1);
+      if (score < finalScore) {
+        finalScore = score;
+        finalDiff = avgDiff;
+        finalCx = cx;
+        finalCy = cy;
+      }
+    }
+  }
+
+  const nearEdge =
+    finalCx <= half + 1 ||
+    finalCx >= w - half - 1 ||
+    finalCy <= half + 1 ||
+    finalCy >= h - half - 1;
+
+  // Motiv gilt als verloren bei zu hoher SAD-Abweichung oder wenn es am Bildrand verschwindet
+  const isLost = finalDiff > 42 || (nearEdge && finalDiff > 24);
+
+  return { cx: finalCx, cy: finalCy, avgDiff: finalDiff, isLost };
+}
+
 export default function App() {
   // Kamera- & Medien-States
   const [facingMode, setFacingMode] = useState('environment');
@@ -3000,11 +3393,12 @@ export default function App() {
   const [evIndex, setEvIndex] = useState(DEFAULT_EV_INDEX);
   const [horizonAngle, setHorizonAngle] = useState(0);
   const [noiseDataUrl, setNoiseDataUrl] = useState('');
-
-  // KI-Kompositions-Scanner (Sparkle-Modus)
+  // KI-Kompositions-Scanner (Sparkle-Modus: Scan → Lock → Track → Guide)
   const [sparkleMode, setSparkleMode] = useState(false);
+  const [sparklePhase, setSparklePhase] = useState('idle'); // 'idle' | 'scanning' | 'tracking' | 'lost'
   const [sparkleAutoCrop, setSparkleAutoCrop] = useState(true);
   const [sparkleLocked, setSparkleLocked] = useState(false);
+  const [recommendedZoom, setRecommendedZoom] = useState(1);
   const [exifMeta, setExifMeta] = useState({ shutter: '1/125', iso: 400 });
 
   // UI-Popovers & Modals
@@ -3047,24 +3441,39 @@ export default function App() {
   const demoCanvasRef = useRef(null);
   const sparkleAnalysisCanvasRef = useRef(null);
   const targetBoxRef = useRef({
-    x: 0.14,
-    y: 0.14,
-    width: 0.72,
-    height: 0.72,
-    targetX: 0.5,
-    targetY: 0.5,
+    x: 0.18,
+    y: 0.18,
+    width: 0.64,
+    height: 0.64,
   });
   const currentBoxRef = useRef({
-    x: 0.14,
-    y: 0.14,
-    width: 0.72,
-    height: 0.72,
-    targetX: 0.5,
-    targetY: 0.5,
+    x: 0.18,
+    y: 0.18,
+    width: 0.64,
+    height: 0.64,
   });
   const frameRef = useRef(null);
-  const crosshairRef = useRef(null);
   const guideLineRef = useRef(null);
+  const frameDotRef = useRef(null);
+  const templateRef = useRef(null);
+  const lostFramesRef = useRef(0);
+  const scanTimeoutRef = useRef(null);
+  const scanAbortRef = useRef(null);
+  const scanRequestIdRef = useRef(0);
+  const aiTipHoldUntilRef = useRef(0);
+  const prevZoomScaleRef = useRef(ZOOM_LEVELS[1].scale);
+  const lastRenderedSizeRef = useRef({ w: 0, h: 0 });
+  const sparkleLockedRef = useRef(false);
+  const frameInteractionRef = useRef({
+    mode: 'none', // 'none' | 'pending' | 'draw' | 'move' | 'resize-nw' | 'resize-ne' | 'resize-sw' | 'resize-se'
+    pointerId: null,
+    startClientX: 0,
+    startClientY: 0,
+    startNx: 0,
+    startNy: 0,
+    startBox: null,
+    moved: false,
+  });
   const sparkleStatusDebounceRef = useRef({
     pendingText: '',
     pendingLocked: false,
@@ -3160,36 +3569,33 @@ export default function App() {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
-          facingMode: { ideal: mode },
+          facingMode: mode,
           width: { ideal: 1280 },
           height: { ideal: 720 },
         },
         audio: false,
       });
 
-      // Falls zwischenzeitlich gewechselt oder unmounted wurde, neuen Stream direkt freigeben
       if (requestId !== cameraRequestIdRef.current) {
         stream.getTracks().forEach((track) => track.stop());
         return;
       }
 
       streamRef.current = stream;
+      setCameraError(null);
+      setIsDemoMode(false);
+
       const video = videoRef.current;
       if (video) {
         applyIosVideoAttributes(video);
         video.srcObject = stream;
         try {
-          const playPromise = video.play();
-          if (playPromise !== undefined) {
-            await playPromise;
-          }
+          await video.play();
           setNeedsCameraActivation(video.paused);
         } catch {
           setNeedsCameraActivation(true);
         }
       }
-      setCameraError(null);
-      setIsDemoMode(false);
     } catch (err) {
       if (requestId !== cameraRequestIdRef.current) return;
       setCameraError(err?.message || 'Camera access denied');
@@ -3198,24 +3604,16 @@ export default function App() {
     }
   }, [applyIosVideoAttributes]);
 
-  // iOS-Safari-Fix: Attribute zwingend im useEffect setzen
-  useEffect(() => {
-    applyIosVideoAttributes(videoRef.current);
-  }, [isDemoMode, applyIosVideoAttributes]);
-
+  // Kamera-Lebenszyklus beim Wechsel von Modus oder Kamera
   useEffect(() => {
     if (!isDemoMode) {
       startCamera(facingMode);
     } else {
-      cameraRequestIdRef.current += 1;
-      setNeedsCameraActivation(false);
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((track) => track.stop());
         streamRef.current = null;
       }
-      if (videoRef.current) {
-        videoRef.current.srcObject = null;
-      }
+      setNeedsCameraActivation(false);
     }
 
     return () => {
@@ -3227,245 +3625,437 @@ export default function App() {
     };
   }, [facingMode, isDemoMode, startCamera]);
 
-  // Interaktives Demo-Canvas rendern, wenn Demo-Modus aktiv ist
+  // iOS Safari playsinline-Attribute nach Mount sicherstellen
   useEffect(() => {
-    if (!isDemoMode) return;
+    if (!isDemoMode && videoRef.current) {
+      applyIosVideoAttributes(videoRef.current);
+    }
+  }, [isDemoMode, facingMode, applyIosVideoAttributes]);
+
+  // Prozedurales Demo-Canvas bei Szenen-, Kamera- oder Pan-Änderungen neu zeichnen
+  useEffect(() => {
+    if (!isDemoMode || !demoCanvasRef.current) return;
     const canvas = demoCanvasRef.current;
-    if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     drawDemoScene(ctx, canvas.width, canvas.height, demoScene, facingMode, demoPan.x, demoPan.y);
   }, [isDemoMode, demoScene, facingMode, demoPan]);
 
-  // Geräte-Neigung (DeviceOrientationEvent) für Sparkle-Scanner & Horizont-Wasserwaage
+  // Geräte-Neigung (DeviceOrientationEvent) für die Pro-Controls Horizont-Wasserwaage
   useEffect(() => {
-    if (!sparkleMode && !proControlsOpen) {
-      setHorizonAngle(0);
-      return;
-    }
-
-    const handleOrientation = (e) => {
-      const beta = typeof e.beta === 'number' ? e.beta : null;
-      const gamma = typeof e.gamma === 'number' ? e.gamma : null;
-      deviceTiltRef.current = { beta, gamma };
-      // State-Update nur wenn Pro Controls offen sind und sich der Winkel merklich ändert
-      if (proControlsOpen && gamma !== null) {
-        setHorizonAngle((prev) => {
-          const next = prev + (gamma - prev) * 0.25;
-          const quantized = Math.round(next * 2) / 2;
-          return Math.abs(quantized - prev) >= 0.5 ? quantized : prev;
-        });
+    if (typeof window === 'undefined') return;
+    const handleOrientation = (event) => {
+      deviceTiltRef.current = { beta: event.beta, gamma: event.gamma };
+      if (!proControlsOpen) return;
+      if (typeof event.gamma === 'number' && !Number.isNaN(event.gamma)) {
+        const nextAngle = Math.max(-45, Math.min(45, event.gamma));
+        setHorizonAngle((prev) => (Math.abs(prev - nextAngle) >= 0.4 ? nextAngle : prev));
       }
     };
 
     window.addEventListener('deviceorientation', handleOrientation);
     return () => window.removeEventListener('deviceorientation', handleOrientation);
-  }, [sparkleMode, proControlsOpen]);
+  }, [proControlsOpen]);
 
-  // KI-Kompositions-Scanner: Entschlackte Offscreen-Analyse (24x32px, 250ms) — läuft NUR wenn Sparkle aktiv ist (sonst 0% CPU)
-  useEffect(() => {
-    if (!sparkleMode) {
-      setSparkleLocked(false);
-      sparkleStatusDebounceRef.current = {
-        pendingText: '',
-        pendingLocked: false,
-        since: 0,
-        committedText: '',
-      };
-      return;
-    }
-
+  // Offscreen-Analyse-Canvas (64×85px) lazily anlegen
+  const getAnalysisContext = useCallback(() => {
     if (!sparkleAnalysisCanvasRef.current) {
-      const offscreen = document.createElement('canvas');
-      offscreen.width = 24;
-      offscreen.height = 32;
-      sparkleAnalysisCanvasRef.current = offscreen;
-    } else if (
-      sparkleAnalysisCanvasRef.current.width !== 24 ||
-      sparkleAnalysisCanvasRef.current.height !== 32
-    ) {
-      sparkleAnalysisCanvasRef.current.width = 24;
-      sparkleAnalysisCanvasRef.current.height = 32;
+      const c = document.createElement('canvas');
+      c.width = ANALYSIS_W;
+      c.height = ANALYSIS_H;
+      sparkleAnalysisCanvasRef.current = c;
     }
+    return sparkleAnalysisCanvasRef.current.getContext('2d', { willReadFrequently: true });
+  }, []);
 
-    const DEADZONE = 0.03; // Änderungen unter 3% ignorieren -> kein Zittern bei ruhiger Hand
-    const STATUS_DEBOUNCE_MS = 400; // Status-Text 400ms entprellen -> kein Flackern
-
-    const analyzeFrame = () => {
+  // Extrahiert ein 16×16px Graustufen-Template aus dem aktuellen Frame für den gegebenen Zielrahmen
+  const anchorTemplateFromBox = useCallback(
+    (box) => {
       const sourceEl =
         !isDemoMode && videoRef.current && videoRef.current.readyState >= 2
           ? videoRef.current
           : demoCanvasRef.current;
-      if (!sourceEl) return;
+      const ctx = getAnalysisContext();
+      if (!sourceEl || !ctx || !box) return false;
 
-      const offscreen = sparkleAnalysisCanvasRef.current;
-      const w = offscreen.width;
-      const h = offscreen.height;
-      const ctx = offscreen.getContext('2d', { willReadFrequently: true });
-      if (!ctx) return;
+      const drawn = drawViewfinderToAnalysisCanvas(
+        ctx,
+        ANALYSIS_W,
+        ANALYSIS_H,
+        sourceEl,
+        currentAspect.ratio,
+        currentZoom.scale,
+        facingMode === 'user'
+      );
+      if (!drawn) return false;
+
+      const { data } = ctx.getImageData(0, 0, ANALYSIS_W, ANALYSIS_H);
+      const gray = new Float32Array(ANALYSIS_W * ANALYSIS_H);
+      for (let i = 0; i < ANALYSIS_W * ANALYSIS_H; i++) {
+        const p = i * 4;
+        gray[i] = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+      }
+
+      templateRef.current = extractTemplate16x16(
+        gray,
+        ANALYSIS_W,
+        ANALYSIS_H,
+        (box.x + box.width / 2) * ANALYSIS_W,
+        (box.y + box.height / 2) * ANALYSIS_H
+      );
+      lostFramesRef.current = 0;
+      return true;
+    },
+    [currentAspect.ratio, currentZoom.scale, facingMode, getAnalysisContext, isDemoMode]
+  );
+
+  // 1. EINMAL SCANNEN & EINRASTEN (Optional via Vision-KI /api/scan, mit lautlosem lokalem 64×85px Fallback → Lock + 16×16 Template)
+  const runSparkleScan = useCallback(() => {
+    if (scanTimeoutRef.current) {
+      clearTimeout(scanTimeoutRef.current);
+      scanTimeoutRef.current = null;
+    }
+    if (scanAbortRef.current) {
+      scanAbortRef.current.abort();
+      scanAbortRef.current = null;
+    }
+
+    const reqId = ++scanRequestIdRef.current;
+    const scanStartedAt = performance.now();
+
+    templateRef.current = null;
+    lostFramesRef.current = 0;
+    aiTipHoldUntilRef.current = 0;
+    sparkleLockedRef.current = false;
+    setSparkleLocked(false);
+    setSparkleMode(true);
+    setSparklePhase('scanning');
+    setStatusMessage('Reading light & composition...');
+    sparkleStatusDebounceRef.current = {
+      pendingText: '',
+      pendingLocked: false,
+      since: 0,
+      committedText: 'Reading light & composition...',
+    };
+
+    const getActiveSourceEl = () =>
+      !isDemoMode && videoRef.current && videoRef.current.readyState >= 2
+        ? videoRef.current
+        : demoCanvasRef.current;
+
+    const updateAutoExifFromCurrentFrame = () => {
+      if (!isAutoPro) return;
+      const sourceEl = getActiveSourceEl();
+      const ctx = getAnalysisContext();
+      if (
+        !sourceEl ||
+        !ctx ||
+        !drawViewfinderToAnalysisCanvas(
+          ctx,
+          ANALYSIS_W,
+          ANALYSIS_H,
+          sourceEl,
+          currentAspect.ratio,
+          currentZoom.scale,
+          facingMode === 'user'
+        )
+      ) {
+        return;
+      }
+      const { data } = ctx.getImageData(0, 0, ANALYSIS_W, ANALYSIS_H);
+      let lumSum = 0;
+      const total = ANALYSIS_W * ANALYSIS_H;
+      for (let i = 0; i < total; i++) {
+        const p = i * 4;
+        lumSum += 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+      }
+      const avgLum = lumSum / total;
+      const shutter =
+        avgLum > 165 ? '1/1000' : avgLum > 130 ? '1/500' : avgLum > 95 ? '1/250' : avgLum > 65 ? '1/125' : '1/60';
+      const iso = avgLum > 150 ? 100 : avgLum > 110 ? 200 : avgLum > 75 ? 400 : 800;
+      setExifMeta({ shutter, iso });
+    };
+
+    // Lautloser lokaler Fallback (64×85px Heuristik)
+    const runLocalFallback = () => {
+      if (reqId !== scanRequestIdRef.current) return;
+
+      const executeLocal = () => {
+        if (reqId !== scanRequestIdRef.current) return;
+        scanTimeoutRef.current = null;
+
+        const sourceEl = getActiveSourceEl();
+        const ctx = getAnalysisContext();
+
+        if (
+          sourceEl &&
+          ctx &&
+          drawViewfinderToAnalysisCanvas(
+            ctx,
+            ANALYSIS_W,
+            ANALYSIS_H,
+            sourceEl,
+            currentAspect.ratio,
+            currentZoom.scale,
+            facingMode === 'user'
+          )
+        ) {
+          const result = analyzeSingleFrameComposition(ctx, ANALYSIS_W, ANALYSIS_H, currentZoom.value);
+          targetBoxRef.current = { ...result.box };
+          const pad = 0.04;
+          currentBoxRef.current = {
+            x: Math.max(0.02, result.box.x - pad),
+            y: Math.max(0.02, result.box.y - pad),
+            width: Math.min(0.96, result.box.width + pad * 2),
+            height: Math.min(0.96, result.box.height + pad * 2),
+          };
+          templateRef.current = result.template;
+          setRecommendedZoom(result.recommendedZoom);
+
+          if (isAutoPro) {
+            const avgLum = result.avgLum;
+            const shutter =
+              avgLum > 165 ? '1/1000' : avgLum > 130 ? '1/500' : avgLum > 95 ? '1/250' : avgLum > 65 ? '1/125' : '1/60';
+            const iso = avgLum > 150 ? 100 : avgLum > 110 ? 200 : avgLum > 75 ? 400 : 800;
+            setExifMeta({ shutter, iso });
+          }
+
+          triggerHaptic(10);
+          setSparklePhase('tracking');
+        } else {
+          const fallbackBox = { x: 0.18, y: 0.18, width: 0.64, height: 0.64 };
+          targetBoxRef.current = { ...fallbackBox };
+          currentBoxRef.current = { ...fallbackBox };
+          setRecommendedZoom(currentZoom.value >= 1 ? currentZoom.value : 1);
+          setSparklePhase('tracking');
+        }
+      };
+
+      // Mindestens 500ms Scan-Animation vollenden, falls /api/scan sofort abgelehnt/404 wurde
+      const remaining = Math.max(0, 500 - (performance.now() - scanStartedAt));
+      if (remaining > 20) {
+        scanTimeoutRef.current = setTimeout(executeLocal, remaining);
+      } else {
+        executeLocal();
+      }
+    };
+
+    // Einzelnes stark komprimiertes JPEG (max. 512px Breite, Qualität 0.6) aufnehmen
+    const snapshot = captureScanSnapshotJpeg(
+      getActiveSourceEl(),
+      currentAspect.ratio,
+      currentZoom.scale,
+      facingMode === 'user'
+    );
+
+    if (!snapshot) {
+      runLocalFallback();
+      return;
+    }
+
+    const controller = new AbortController();
+    scanAbortRef.current = controller;
+    const fetchTimeout = setTimeout(() => controller.abort(), 5000);
+
+    fetch('/api/scan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        image: snapshot,
+        aspectRatio: currentAspect.label,
+      }),
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+      })
+      .then((payload) => {
+        clearTimeout(fetchTimeout);
+        if (reqId !== scanRequestIdRef.current) return;
+        scanAbortRef.current = null;
+
+        const aiBox = sanitizeVisionBox(payload);
+        if (!aiBox) {
+          runLocalFallback();
+          return;
+        }
+
+        const aiZoom = parseRecommendedZoom(payload.recommendedZoom, aiBox.width, currentZoom.value);
+        const aiTip =
+          typeof payload.tip === 'string' && payload.tip.trim().length > 0
+            ? payload.tip.trim()
+            : null;
+
+        // Exakte Vision-Box direkt an das bestehende Template-Matching-Live-Tracking übergeben
+        targetBoxRef.current = { ...aiBox };
+        const pad = 0.04;
+        currentBoxRef.current = {
+          x: Math.max(0.02, aiBox.x - pad),
+          y: Math.max(0.02, aiBox.y - pad),
+          width: Math.min(0.96, aiBox.width + pad * 2),
+          height: Math.min(0.96, aiBox.height + pad * 2),
+        };
+        setRecommendedZoom(aiZoom);
+        anchorTemplateFromBox(aiBox);
+        updateAutoExifFromCurrentFrame();
+
+        if (aiTip) {
+          setStatusMessage(aiTip);
+          sparkleStatusDebounceRef.current = {
+            pendingText: aiTip,
+            pendingLocked: false,
+            since: performance.now(),
+            committedText: aiTip,
+          };
+          // Kurzen KI-Tipp 2.8s in der Statuszeile anzeigen, bevor Live-Richtungsanweisungen übernehmen
+          aiTipHoldUntilRef.current = performance.now() + 2800;
+        }
+
+        triggerHaptic(10);
+        setSparklePhase('tracking');
+      })
+      .catch(() => {
+        clearTimeout(fetchTimeout);
+        if (reqId !== scanRequestIdRef.current) return;
+        scanAbortRef.current = null;
+        // Lautlos auf die lokale Scan-Heuristik zurückfallen
+        runLocalFallback();
+      });
+  }, [
+    anchorTemplateFromBox,
+    currentAspect.label,
+    currentAspect.ratio,
+    currentZoom.scale,
+    currentZoom.value,
+    facingMode,
+    getAnalysisContext,
+    isAutoPro,
+    isDemoMode,
+  ]);
+
+  // 2. ECHTES LIVE-TRACKING (60ms SAD-Template-Matching) & 3. EXAKTE GUIDANCE AUS VEKTOR (Suchermitte → Rahmenmitte)
+  useEffect(() => {
+    if (!sparkleMode || sparklePhase !== 'tracking') {
+      if (sparklePhase !== 'tracking') {
+        sparkleLockedRef.current = false;
+        setSparkleLocked(false);
+      }
+      return;
+    }
+
+    const STATUS_DEBOUNCE_MS = 240;
+
+    const trackStep = () => {
+      // Während der Nutzer den Rahmen manuell zieht/verschiebt/skaliert, Tracking pausieren
+      const interMode = frameInteractionRef.current.mode;
+      if (interMode !== 'none' && interMode !== 'pending') return;
+
+      const sourceEl =
+        !isDemoMode && videoRef.current && videoRef.current.readyState >= 2
+          ? videoRef.current
+          : demoCanvasRef.current;
+      const ctx = getAnalysisContext();
+      if (!sourceEl || !ctx) return;
 
       try {
-        ctx.drawImage(sourceEl, 0, 0, w, h);
-        const { data } = ctx.getImageData(0, 0, w, h);
+        const drawn = drawViewfinderToAnalysisCanvas(
+          ctx,
+          ANALYSIS_W,
+          ANALYSIS_H,
+          sourceEl,
+          currentAspect.ratio,
+          currentZoom.scale,
+          facingMode === 'user'
+        );
+        if (!drawn) return;
 
-        // Graustufen-Puffer & durchschnittliche Helligkeit für Live-EXIF (nur 768 Pixel)
-        const gray = new Float32Array(w * h);
-        let lumSum = 0;
-        for (let i = 0; i < w * h; i++) {
+        const { data } = ctx.getImageData(0, 0, ANALYSIS_W, ANALYSIS_H);
+        const gray = new Float32Array(ANALYSIS_W * ANALYSIS_H);
+        for (let i = 0; i < ANALYSIS_W * ANALYSIS_H; i++) {
           const p = i * 4;
-          const lum = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
-          gray[i] = lum;
-          lumSum += lum;
+          gray[i] = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
         }
-        const avgLum = lumSum / (w * h);
 
-        // Realistische EXIF-Werte nur bei echter Änderung in den State schreiben
-        if (isAutoPro) {
-          const shutter =
-            avgLum > 165 ? '1/1000' : avgLum > 130 ? '1/500' : avgLum > 95 ? '1/250' : avgLum > 65 ? '1/125' : '1/60';
-          const iso = avgLum > 150 ? 100 : avgLum > 110 ? 200 : avgLum > 75 ? 400 : 800;
-          setExifMeta((prev) =>
-            prev.shutter === shutter && prev.iso === iso ? prev : { shutter, iso }
+        // Falls noch kein Template gespeichert war (z. B. nach Init), jetzt direkt an aktueller Box verankern
+        if (!templateRef.current) {
+          const b = targetBoxRef.current;
+          templateRef.current = extractTemplate16x16(
+            gray,
+            ANALYSIS_W,
+            ANALYSIS_H,
+            (b.x + b.width / 2) * ANALYSIS_W,
+            (b.y + b.height / 2) * ANALYSIS_H
           );
+          lostFramesRef.current = 0;
+          return;
         }
 
-        // 6x8 Grid auf 24x32px: ultraleichte Sobel-Kantenenergie pro 4x4-Zelle
-        const cols = 6;
-        const rows = 8;
-        const cellW = w / cols;
-        const cellH = h / rows;
-        const energies = new Float32Array(cols * rows);
-        let totalEnergy = 0;
-        let maxEnergy = 0;
+        // SAD Template Matching in der Umgebung der letzten Position
+        const match = matchTemplateSAD(gray, ANALYSIS_W, ANALYSIS_H, templateRef.current, 12);
 
-        for (let gy = 0; gy < rows; gy++) {
-          for (let gx = 0; gx < cols; gx++) {
-            let cellSum = 0;
-            const x0 = Math.max(1, Math.floor(gx * cellW));
-            const x1 = Math.min(w - 1, Math.floor((gx + 1) * cellW));
-            const y0 = Math.max(1, Math.floor(gy * cellH));
-            const y1 = Math.min(h - 1, Math.floor((gy + 1) * cellH));
+        if (match.isLost) {
+          lostFramesRef.current += 1;
+          if (lostFramesRef.current >= 6) {
+            sparkleLockedRef.current = false;
+            setSparkleLocked(false);
+            setSparklePhase('lost');
+            setStatusMessage('Subject lost – tap ✨ to rescan');
+            return;
+          }
+        } else {
+          lostFramesRef.current = 0;
+          const prevBox = targetBoxRef.current;
+          const newCxNorm = match.cx / ANALYSIS_W;
+          const newCyNorm = match.cy / ANALYSIS_H;
 
-            for (let y = y0; y < y1; y++) {
-              for (let x = x0; x < x1; x++) {
-                const idx = y * w + x;
-                const sx =
-                  -gray[idx - w - 1] + gray[idx - w + 1] -
-                  2 * gray[idx - 1] + 2 * gray[idx + 1] -
-                  gray[idx + w - 1] + gray[idx + w + 1];
-                const sy =
-                  -gray[idx - w - 1] - 2 * gray[idx - w] - gray[idx - w + 1] +
-                  gray[idx + w - 1] + 2 * gray[idx + w] + gray[idx + w + 1];
-                cellSum += Math.hypot(sx, sy);
-              }
-            }
-            const val = cellSum / Math.max(1, (x1 - x0) * (y1 - y0));
-            energies[gy * cols + gx] = val;
-            totalEnergy += val;
-            if (val > maxEnergy) maxEnergy = val;
+          // Such-Anker sanft mitführen (Template-Pixel bleiben stabil gegen Drift)
+          templateRef.current.cx = match.cx;
+          templateRef.current.cy = match.cy;
+
+          const nextX = Math.min(1 - prevBox.width - 0.02, Math.max(0.02, newCxNorm - prevBox.width / 2));
+          const nextY = Math.min(1 - prevBox.height - 0.02, Math.max(0.02, newCyNorm - prevBox.height / 2));
+
+          // Winzige Sub-Pixel-Schwankungen (< 1.2%) glätten
+          if (Math.abs(nextX - prevBox.x) >= 0.012 || Math.abs(nextY - prevBox.y) >= 0.012) {
+            prevBox.x = nextX;
+            prevBox.y = nextY;
           }
         }
 
-        // Gewichteter Schwerpunkt der stärksten Kontrast-Hotspots
-        let weightedX = 0;
-        let weightedY = 0;
-        let weightSum = 0;
-        let activeCells = 0;
-        const threshold = maxEnergy * 0.42;
+        // Exakte Guidance aus dem Vektor (Suchermitte 0.5/0.5 → Rahmenmitte) & Zoom-Faktor
+        const box = targetBoxRef.current;
+        const frameCx = box.x + box.width / 2;
+        const frameCy = box.y + box.height / 2;
+        const dx = frameCx - 0.5;
+        const dy = frameCy - 0.5;
+        const dist = Math.hypot(dx, dy);
 
-        for (let gy = 0; gy < rows; gy++) {
-          for (let gx = 0; gx < cols; gx++) {
-            const e = energies[gy * cols + gx];
-            if (e >= threshold) {
-              const nx = (gx + 0.5) / cols;
-              const ny = (gy + 0.5) / rows;
-              weightedX += nx * e;
-              weightedY += ny * e;
-              weightSum += e;
-              activeCells += 1;
-            }
-          }
-        }
+        const needsZoomIn =
+          recommendedZoom > currentZoom.value + 0.05 ||
+          (box.width < 0.42 && currentZoom.value < 2);
+        const tooSmallEvenZoomed = box.width < 0.34 && currentZoom.value >= 2;
 
-        const cx = weightSum > 0 ? weightedX / weightSum : 0.5;
-        const cy = weightSum > 0 ? weightedY / weightSum : 0.5;
-        const areaRatio = activeCells / (cols * rows);
-
-        // Nächster Rule-of-Thirds / Golden-Ratio Zielpunkt
-        const anchors = [
-          { x: 1 / 3, y: 1 / 3 },
-          { x: 2 / 3, y: 1 / 3 },
-          { x: 1 / 3, y: 2 / 3 },
-          { x: 2 / 3, y: 2 / 3 },
-          { x: 0.382, y: 0.382 },
-          { x: 0.618, y: 0.382 },
-          { x: 0.5, y: 0.5 },
-        ];
-        let bestAnchor = anchors[6];
-        let minDist = Infinity;
-        for (const a of anchors) {
-          const d = Math.hypot(cx - a.x, cy - a.y);
-          if (d < minDist) {
-            minDist = d;
-            bestAnchor = a;
-          }
-        }
-
-        // Optimalen Zielrahmen um den Schwerpunkt berechnen
-        const nextWidth = Math.min(0.84, Math.max(0.54, 0.58 + areaRatio * 0.45));
-        const nextHeight = Math.min(0.84, Math.max(0.54, 0.58 + areaRatio * 0.45));
-        const nextTargetX = Math.min(0.82, Math.max(0.18, cx * 0.65 + bestAnchor.x * 0.35));
-        const nextTargetY = Math.min(0.82, Math.max(0.18, cy * 0.65 + bestAnchor.y * 0.35));
-        const nextX = Math.min(1 - nextWidth - 0.04, Math.max(0.04, nextTargetX - nextWidth / 2));
-        const nextY = Math.min(1 - nextHeight - 0.04, Math.max(0.04, nextTargetY - nextHeight / 2));
-
-        // 3%-Deadzone: Zielposition nur aktualisieren, wenn Änderung >= 3% ist
-        const prevTarget = targetBoxRef.current;
-        const maxBoxDelta = Math.max(
-          Math.abs(nextX - prevTarget.x),
-          Math.abs(nextY - prevTarget.y),
-          Math.abs(nextWidth - prevTarget.width),
-          Math.abs(nextHeight - prevTarget.height)
-        );
-        const maxPointDelta = Math.max(
-          Math.abs(nextTargetX - prevTarget.targetX),
-          Math.abs(nextTargetY - prevTarget.targetY)
-        );
-
-        if (maxBoxDelta >= DEADZONE) {
-          prevTarget.x = nextX;
-          prevTarget.y = nextY;
-          prevTarget.width = nextWidth;
-          prevTarget.height = nextHeight;
-        }
-        if (maxPointDelta >= DEADZONE) {
-          prevTarget.targetX = nextTargetX;
-          prevTarget.targetY = nextTargetY;
-        }
-
-        // Offset zur Sucher-Mitte + optionale Geräte-Neigung auf Basis des stabilisierten Zielpunkts
-        const dx = prevTarget.targetX - 0.5;
-        const dy = prevTarget.targetY - 0.5;
-        const tiltGamma = deviceTiltRef.current.gamma;
-        const tiltOff = typeof tiltGamma === 'number' && Math.abs(tiltGamma) > 14 ? tiltGamma : 0;
-
-        let instruction = 'Perfect frame. Shoot.';
+        let instruction = "That's the shot. Shoot.";
         let isLocked = false;
 
-        if (areaRatio > 0.78) {
-          instruction = 'Step back a little';
-        } else if (areaRatio < 0.08 && totalEnergy > 0) {
-          instruction = 'Move a bit closer';
-        } else if (Math.abs(dy) > 0.075) {
-          instruction = dy < 0 ? 'Move your phone up' : 'Move your phone down';
-        } else if (Math.abs(dx) > 0.075 || Math.abs(tiltOff) > 14) {
-          instruction = dx > 0 || tiltOff > 14 ? 'Tilt slightly right' : 'Tilt slightly left';
+        if (needsZoomIn) {
+          const targetZ = recommendedZoom >= 2 ? '2x' : `${recommendedZoom}x`;
+          instruction = `Zoom in to ${targetZ}`;
+        } else if (tooSmallEvenZoomed) {
+          instruction = 'Step closer';
+        } else if (dist >= 0.08) {
+          if (Math.abs(dy) >= Math.abs(dx)) {
+            instruction = dy < 0 ? 'Move your phone up' : 'Move your phone down';
+          } else {
+            instruction = dx < 0 ? 'Pan slightly left' : 'Pan slightly right';
+          }
         } else {
-          instruction = 'Perfect frame. Shoot.';
+          instruction = "That's the shot. Shoot.";
           isLocked = true;
         }
 
-        // Status-Text & Lock-Status mit ~400ms Debounce aktualisieren (kein Flackern)
+        // Entprelltes Status- & Lock-Update (kein Flackern; Vision-KI-Tipp kurz stehen lassen)
         const now = performance.now();
         const db = sparkleStatusDebounceRef.current;
         if (instruction !== db.pendingText || isLocked !== db.pendingLocked) {
@@ -3473,28 +4063,78 @@ export default function App() {
           db.pendingLocked = isLocked;
           db.since = now;
         } else if (now - db.since >= STATUS_DEBOUNCE_MS) {
-          if (db.committedText !== instruction) {
+          const holdingAiTip = now < aiTipHoldUntilRef.current && !isLocked;
+          if (!holdingAiTip && db.committedText !== instruction) {
             db.committedText = instruction;
             setStatusMessage(instruction);
           }
-          setSparkleLocked((prev) => (prev === isLocked ? prev : isLocked));
+          if (sparkleLockedRef.current !== isLocked) {
+            sparkleLockedRef.current = isLocked;
+            setSparkleLocked(isLocked);
+            if (isLocked) {
+              aiTipHoldUntilRef.current = 0;
+              triggerHaptic(10);
+            }
+          }
         }
       } catch {
         // Fallback bei nicht-lesbarem Frame
       }
     };
 
-    analyzeFrame();
-    const timer = setInterval(analyzeFrame, 250);
+    trackStep();
+    const timer = setInterval(trackStep, 60);
     return () => clearInterval(timer);
-  }, [sparkleMode, isDemoMode, isAutoPro]);
+  }, [
+    sparkleMode,
+    sparklePhase,
+    isDemoMode,
+    currentAspect.ratio,
+    currentZoom.scale,
+    currentZoom.value,
+    facingMode,
+    recommendedZoom,
+    getAnalysisContext,
+  ]);
 
-  // 60/120-FPS GPU-LERP-Animation: ausschließlich transform: translate3d/scale3d, KEIN setState im Loop
+  // Wenn der Nutzer während des Trackings den Zoom ändert (z. B. 1x → 2x), skaliert der Rahmen proportional mit und aktualisiert den Tracking-Anker
+  useEffect(() => {
+    const prevScale = prevZoomScaleRef.current;
+    const nextScale = currentZoom.scale;
+    prevZoomScaleRef.current = nextScale;
+
+    if (!sparkleMode || sparklePhase !== 'tracking' || prevScale === nextScale) return;
+
+    const ratio = nextScale / prevScale;
+    const prev = targetBoxRef.current;
+    const oldCx = prev.x + prev.width / 2;
+    const oldCy = prev.y + prev.height / 2;
+    const newW = Math.min(0.9, Math.max(0.22, prev.width * ratio));
+    const newH = Math.min(0.9, Math.max(0.22, prev.height * ratio));
+    const newCx = Math.min(1 - newW / 2 - 0.02, Math.max(newW / 2 + 0.02, 0.5 + (oldCx - 0.5) * ratio));
+    const newCy = Math.min(1 - newH / 2 - 0.02, Math.max(newH / 2 + 0.02, 0.5 + (oldCy - 0.5) * ratio));
+
+    const updatedBox = {
+      x: newCx - newW / 2,
+      y: newCy - newH / 2,
+      width: newW,
+      height: newH,
+    };
+    targetBoxRef.current = updatedBox;
+    // Template kurz nach CSS-Zoom-Transition neu verankern
+    const refreshId = setTimeout(() => {
+      anchorTemplateFromBox(targetBoxRef.current);
+    }, 120);
+    return () => clearTimeout(refreshId);
+  }, [currentZoom.scale, sparkleMode, sparklePhase, anchorTemplateFromBox]);
+
+  // 60/120-FPS GPU-LERP-Animation: ausschließlich transform: translate3d für Bewegung, KEIN setState im Loop
   useEffect(() => {
     if (!sparkleMode) return;
 
     let active = true;
     let rafId = null;
+    lastRenderedSizeRef.current = { w: 0, h: 0 };
 
     const applyBoxToDom = () => {
       const container = viewfinderRef.current;
@@ -3505,27 +4145,37 @@ export default function App() {
       if (cw <= 0 || ch <= 0) return;
 
       const current = currentBoxRef.current;
+      const px = current.x * cw;
+      const py = current.y * ch;
+      const pw = current.width * cw;
+      const ph = current.height * ch;
+      const fcx = (current.x + current.width / 2) * 100;
+      const fcy = (current.y + current.height / 2) * 100;
 
-      // Ausschließlich GPU-Compositor transform (kein top/left/width/height Layout-Thrashing)
       if (frameRef.current) {
-        const px = current.x * cw;
-        const py = current.y * ch;
-        frameRef.current.style.transform = `translate3d(${px.toFixed(2)}px, ${py.toFixed(2)}px, 0) scale3d(${current.width.toFixed(4)}, ${current.height.toFixed(4)}, 1)`;
-      }
-
-      if (crosshairRef.current) {
-        const tx = current.targetX * cw - 8;
-        const ty = current.targetY * ch - 8;
-        crosshairRef.current.style.transform = `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0)`;
+        frameRef.current.style.transform = `translate3d(${px.toFixed(2)}px, ${py.toFixed(2)}px, 0)`;
+        // Breite/Höhe nur aktualisieren, wenn sie sich merklich geändert haben (während Tracking 0 Reflows)
+        if (
+          Math.abs(pw - lastRenderedSizeRef.current.w) > 0.5 ||
+          Math.abs(ph - lastRenderedSizeRef.current.h) > 0.5
+        ) {
+          frameRef.current.style.width = `${pw.toFixed(1)}px`;
+          frameRef.current.style.height = `${ph.toFixed(1)}px`;
+          lastRenderedSizeRef.current = { w: pw, h: ph };
+        }
       }
 
       if (guideLineRef.current) {
-        guideLineRef.current.setAttribute('x2', `${(current.targetX * 100).toFixed(2)}%`);
-        guideLineRef.current.setAttribute('y2', `${(current.targetY * 100).toFixed(2)}%`);
+        guideLineRef.current.setAttribute('x2', `${fcx.toFixed(2)}%`);
+        guideLineRef.current.setAttribute('y2', `${fcy.toFixed(2)}%`);
+      }
+
+      if (frameDotRef.current) {
+        frameDotRef.current.setAttribute('cx', `${fcx.toFixed(2)}%`);
+        frameDotRef.current.setAttribute('cy', `${fcy.toFixed(2)}%`);
       }
     };
 
-    // Sofort initial positionieren, damit es beim Öffnen keinen Sprung gibt
     applyBoxToDom();
 
     const animateFrame = () => {
@@ -3533,28 +4183,26 @@ export default function App() {
 
       const target = targetBoxRef.current;
       const current = currentBoxRef.current;
+      const isManipulating =
+        frameInteractionRef.current.mode !== 'none' &&
+        frameInteractionRef.current.mode !== 'pending';
+      const lerp = isManipulating ? 0.55 : 0.16;
 
       const dx = target.x - current.x;
       const dy = target.y - current.y;
       const dw = target.width - current.width;
       const dh = target.height - current.height;
-      const dtx = target.targetX - current.targetX;
-      const dty = target.targetY - current.targetY;
 
       if (
-        Math.abs(dx) > 0.0004 ||
-        Math.abs(dy) > 0.0004 ||
-        Math.abs(dw) > 0.0004 ||
-        Math.abs(dh) > 0.0004 ||
-        Math.abs(dtx) > 0.0004 ||
-        Math.abs(dty) > 0.0004
+        Math.abs(dx) > 0.0003 ||
+        Math.abs(dy) > 0.0003 ||
+        Math.abs(dw) > 0.0003 ||
+        Math.abs(dh) > 0.0003
       ) {
-        current.x += dx * 0.12;
-        current.y += dy * 0.12;
-        current.width += dw * 0.12;
-        current.height += dh * 0.12;
-        current.targetX += dtx * 0.12;
-        current.targetY += dty * 0.12;
+        current.x += dx * lerp;
+        current.y += dy * lerp;
+        current.width += dw * lerp;
+        current.height += dh * lerp;
         applyBoxToDom();
       }
 
@@ -3566,7 +4214,7 @@ export default function App() {
       active = false;
       if (rafId !== null) cancelAnimationFrame(rafId);
     };
-  }, [sparkleMode]);
+  }, [sparkleMode, sparklePhase]);
 
   // Manuelle EXIF-Werte synchronisieren, sobald Pro Controls geändert werden
   useEffect(() => {
@@ -3715,6 +4363,8 @@ export default function App() {
       if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current);
       if (focusTimeoutRef.current) clearTimeout(focusTimeoutRef.current);
       if (shutterFlashTimeoutRef.current) clearTimeout(shutterFlashTimeoutRef.current);
+      if (scanTimeoutRef.current) clearTimeout(scanTimeoutRef.current);
+      if (scanAbortRef.current) scanAbortRef.current.abort();
     };
   }, []);
 
@@ -3934,61 +4584,259 @@ export default function App() {
   // KI-Kompositions-Scanner (Sparkle-Modus) ein- oder ausschalten
   const toggleSparkleMode = () => {
     setOpenMenu(null);
-    setSparkleMode((prev) => {
-      const next = !prev;
-      if (!next) {
-        setStatusMessage('Point your camera and tap the ✨ button');
-      } else {
-        setStatusMessage('Scanning scene for optimal framing...');
+    if (sparkleMode) {
+      scanRequestIdRef.current += 1;
+      if (scanTimeoutRef.current) {
+        clearTimeout(scanTimeoutRef.current);
+        scanTimeoutRef.current = null;
       }
-      return next;
-    });
+      if (scanAbortRef.current) {
+        scanAbortRef.current.abort();
+        scanAbortRef.current = null;
+      }
+      templateRef.current = null;
+      lostFramesRef.current = 0;
+      aiTipHoldUntilRef.current = 0;
+      sparkleLockedRef.current = false;
+      setSparkleLocked(false);
+      setSparklePhase('idle');
+      setSparkleMode(false);
+      setStatusMessage('Point your camera and tap the ✨ button');
+    } else {
+      runSparkleScan();
+    }
   };
 
-  // Tap-to-Focus im Sucher
-  const handleViewfinderTap = (e) => {
+  // 4. "DEIN RAHMEN": Rahmen im Sucher selbst aufziehen, per Drag an der Mitte verschieben oder an den Ecken skalieren
+  const startFrameManipulation = (e, mode) => {
+    e.stopPropagation();
+    const rect = viewfinderRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    scanRequestIdRef.current += 1;
+    aiTipHoldUntilRef.current = 0;
+    if (scanTimeoutRef.current) {
+      clearTimeout(scanTimeoutRef.current);
+      scanTimeoutRef.current = null;
+    }
+    if (scanAbortRef.current) {
+      scanAbortRef.current.abort();
+      scanAbortRef.current = null;
+    }
+
+    const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    frameInteractionRef.current = {
+      mode,
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startNx: nx,
+      startNy: ny,
+      startBox: { ...currentBoxRef.current },
+      moved: true,
+    };
+    sparkleLockedRef.current = false;
+    setSparkleLocked(false);
+    setStatusMessage(mode === 'move' ? 'Move frame to subject' : 'Resize frame');
+    try {
+      viewfinderRef.current?.setPointerCapture(e.pointerId);
+    } catch {
+      // Pointer capture optional
+    }
+  };
+
+  // Pointer-Down auf dem Sucher (Tap-to-Focus ODER eigenen Rahmen aufziehen)
+  const handlePointerDown = (e) => {
     if (openMenu) {
       setOpenMenu(null);
       return;
     }
     const rect = viewfinderRef.current?.getBoundingClientRect();
     if (!rect) return;
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
 
-    setFocusPoint({ x, y, id: Date.now() });
-    if (focusTimeoutRef.current) clearTimeout(focusTimeoutRef.current);
-    focusTimeoutRef.current = setTimeout(() => setFocusPoint(null), 1200);
-  };
+    const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
 
-  // Interaktives Pan/Tilt & Dragging für den Demo-Modus
-  const handlePointerDown = (e) => {
-    if (!isDemoMode) return;
+    frameInteractionRef.current = {
+      mode: 'pending',
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startNx: nx,
+      startNy: ny,
+      startBox: { ...currentBoxRef.current },
+      moved: false,
+    };
     isDraggingRef.current = true;
     dragStartRef.current = { x: e.clientX, y: e.clientY, panX: demoPan.x, panY: demoPan.y };
   };
 
   const handlePointerMove = (e) => {
-    if (!isDemoMode) return;
     const rect = viewfinderRef.current?.getBoundingClientRect();
     if (!rect) return;
 
-    if (isDraggingRef.current) {
-      const dx = (e.clientX - dragStartRef.current.x) / (rect.width * 0.45);
-      const dy = (e.clientY - dragStartRef.current.y) / (rect.height * 0.45);
-      setDemoPan({
-        x: Math.max(-1, Math.min(1, dragStartRef.current.panX + dx)),
-        y: Math.max(-1, Math.min(1, dragStartRef.current.panY + dy)),
-      });
-    } else if (e.pointerType === 'mouse') {
-      const nx = ((e.clientX - rect.left) / rect.width - 0.5) * 1.1;
-      const ny = ((e.clientY - rect.top) / rect.height - 0.5) * 1.1;
-      setDemoPan({ x: -nx, y: -ny });
+    const inter = frameInteractionRef.current;
+    const nx = Math.max(0.02, Math.min(0.98, (e.clientX - rect.left) / rect.width));
+    const ny = Math.max(0.02, Math.min(0.98, (e.clientY - rect.top) / rect.height));
+
+    // Vom "pending"-Zustand ab 14px Bewegung in "Dein Rahmen" (Aufziehen) wechseln
+    if (inter.mode === 'pending') {
+      const distPx = Math.hypot(e.clientX - inter.startClientX, e.clientY - inter.startClientY);
+      if (distPx >= 14) {
+        scanRequestIdRef.current += 1;
+        aiTipHoldUntilRef.current = 0;
+        if (scanTimeoutRef.current) {
+          clearTimeout(scanTimeoutRef.current);
+          scanTimeoutRef.current = null;
+        }
+        if (scanAbortRef.current) {
+          scanAbortRef.current.abort();
+          scanAbortRef.current = null;
+        }
+        inter.mode = 'draw';
+        inter.moved = true;
+        sparkleLockedRef.current = false;
+        setSparkleLocked(false);
+        if (!sparkleMode) setSparkleMode(true);
+        if (sparklePhase !== 'tracking') setSparklePhase('tracking');
+        setStatusMessage('Drag to frame your subject');
+        try {
+          viewfinderRef.current?.setPointerCapture(e.pointerId);
+        } catch {
+          // Pointer capture optional
+        }
+      }
+    }
+
+    if (inter.mode === 'draw') {
+      const x1 = Math.min(inter.startNx, nx);
+      const y1 = Math.min(inter.startNy, ny);
+      const x2 = Math.max(inter.startNx, nx);
+      const y2 = Math.max(inter.startNy, ny);
+      const w = Math.max(0.14, x2 - x1);
+      const h = Math.max(0.14, y2 - y1);
+      const nextBox = {
+        x: Math.min(0.98 - w, Math.max(0.02, x1)),
+        y: Math.min(0.98 - h, Math.max(0.02, y1)),
+        width: w,
+        height: h,
+      };
+      targetBoxRef.current = nextBox;
+      currentBoxRef.current = { ...nextBox };
+      return;
+    }
+
+    if (inter.mode === 'move' && inter.startBox) {
+      const dnx = nx - inter.startNx;
+      const dny = ny - inter.startNy;
+      const b = inter.startBox;
+      const nextBox = {
+        x: Math.min(0.98 - b.width, Math.max(0.02, b.x + dnx)),
+        y: Math.min(0.98 - b.height, Math.max(0.02, b.y + dny)),
+        width: b.width,
+        height: b.height,
+      };
+      targetBoxRef.current = nextBox;
+      currentBoxRef.current = { ...nextBox };
+      return;
+    }
+
+    if (inter.mode.startsWith('resize-') && inter.startBox) {
+      const b = inter.startBox;
+      const minSize = 0.2;
+      let left = b.x;
+      let top = b.y;
+      let right = b.x + b.width;
+      let bottom = b.y + b.height;
+
+      if (inter.mode === 'resize-nw') {
+        left = Math.min(right - minSize, Math.max(0.02, nx));
+        top = Math.min(bottom - minSize, Math.max(0.02, ny));
+      } else if (inter.mode === 'resize-ne') {
+        right = Math.max(left + minSize, Math.min(0.98, nx));
+        top = Math.min(bottom - minSize, Math.max(0.02, ny));
+      } else if (inter.mode === 'resize-sw') {
+        left = Math.min(right - minSize, Math.max(0.02, nx));
+        bottom = Math.max(top + minSize, Math.min(0.98, ny));
+      } else if (inter.mode === 'resize-se') {
+        right = Math.max(left + minSize, Math.min(0.98, nx));
+        bottom = Math.max(top + minSize, Math.min(0.98, ny));
+      }
+
+      const nextBox = {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+      };
+      targetBoxRef.current = nextBox;
+      currentBoxRef.current = { ...nextBox };
+      return;
+    }
+
+    // Im Demo-Modus: sanftes Maus-Parallax (ermöglicht direktes Testen des Live-Trackings am Desktop!)
+    if (isDemoMode && e.pointerType === 'mouse' && inter.mode === 'none') {
+      const mx = ((e.clientX - rect.left) / rect.width - 0.5) * 1.1;
+      const my = ((e.clientY - rect.top) / rect.height - 0.5) * 1.1;
+      setDemoPan({ x: -mx, y: -my });
     }
   };
 
-  const handlePointerUp = () => {
+  const handlePointerUp = (e) => {
+    const inter = frameInteractionRef.current;
+    const mode = inter.mode;
     isDraggingRef.current = false;
+
+    if (inter.pointerId !== null) {
+      try {
+        viewfinderRef.current?.releasePointerCapture(inter.pointerId);
+      } catch {
+        // Capture bereits freigegeben
+      }
+    }
+
+    // Kurzer Tap ohne Drag → Tap-to-Focus
+    if (mode === 'pending' && !inter.moved) {
+      frameInteractionRef.current.mode = 'none';
+      const rect = viewfinderRef.current?.getBoundingClientRect();
+      if (rect && e?.clientX !== undefined) {
+        const x = e.clientX - rect.left;
+        const y = e.clientY - rect.top;
+        setFocusPoint({ x, y, id: Date.now() });
+        if (focusTimeoutRef.current) clearTimeout(focusTimeoutRef.current);
+        focusTimeoutRef.current = setTimeout(() => setFocusPoint(null), 1200);
+      }
+      return;
+    }
+
+    // Nach Draw / Move / Resize: genauen Bereich als 16×16px Tracking-Anker speichern & Guidance sofort starten
+    if (mode === 'draw' || mode === 'move' || mode.startsWith('resize-')) {
+      const finalBox = { ...currentBoxRef.current };
+      targetBoxRef.current = finalBox;
+      frameInteractionRef.current.mode = 'none';
+
+      // Empfohlenen Zoom anhand der neuen Rahmengröße aktualisieren
+      const nextRecZoom =
+        finalBox.width < 0.44 && currentZoom.value < 2
+          ? 2
+          : currentZoom.value >= 1
+            ? currentZoom.value
+            : 1;
+      setRecommendedZoom(nextRecZoom);
+
+      anchorTemplateFromBox(finalBox);
+      sparkleStatusDebounceRef.current = {
+        pendingText: '',
+        pendingLocked: false,
+        since: 0,
+        committedText: '',
+      };
+      setSparklePhase('tracking');
+      triggerHaptic(10);
+      return;
+    }
+
+    frameInteractionRef.current.mode = 'none';
   };
 
   // Blitz zyklisch umschalten
@@ -4048,11 +4896,37 @@ export default function App() {
         .font-serif-framed { font-family: 'Instrument Serif', Georgia, serif; }
         .font-sans-ui { font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif; }
         @keyframes lockPulse {
-          0%, 100% { border-color: #4ADE80; opacity: 1; }
-          50% { border-color: #E8C547; opacity: 0.78; }
+          0%, 100% {
+            border-color: #E8C547;
+            box-shadow: 0 0 18px rgba(232, 197, 71, 0.55), inset 0 0 10px rgba(232, 197, 71, 0.2);
+          }
+          50% {
+            border-color: #FFF0A6;
+            box-shadow: 0 0 32px rgba(232, 197, 71, 0.92), inset 0 0 16px rgba(232, 197, 71, 0.35);
+          }
         }
         .animate-lock-pulse {
-          animation: lockPulse 1.1s ease-in-out infinite;
+          animation: lockPulse 1.15s ease-in-out infinite;
+        }
+        @keyframes sparkleScanSweep {
+          0% { transform: translate3d(0, 0%, 0); opacity: 0.25; }
+          15% { opacity: 1; }
+          85% { opacity: 1; }
+          100% { transform: translate3d(0, 100%, 0); opacity: 0.25; }
+        }
+        .animate-scan-sweep {
+          animation: sparkleScanSweep 0.65s ease-in-out infinite;
+        }
+        @keyframes shutterGoldenGlow {
+          0%, 100% {
+            box-shadow: 0 0 16px rgba(232, 197, 71, 0.65), 0 0 32px rgba(232, 197, 71, 0.35);
+          }
+          50% {
+            box-shadow: 0 0 24px rgba(232, 197, 71, 0.95), 0 0 44px rgba(232, 197, 71, 0.55);
+          }
+        }
+        .animate-shutter-glow {
+          animation: shutterGoldenGlow 1.15s ease-in-out infinite;
         }
         @keyframes focusPulse {
           0% { transform: translate(-50%, -50%) scale(1.35); opacity: 0; }
@@ -4401,11 +5275,10 @@ export default function App() {
         <main className="flex-1 min-h-0 px-2 flex items-center justify-center overflow-hidden">
           <div
             ref={viewfinderRef}
-            onClick={handleViewfinderTap}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
-            onPointerLeave={handlePointerUp}
+            onPointerCancel={handlePointerUp}
             style={{
               aspectRatio: `${currentAspect.ratio}`,
               width: currentAspect.id === '16:9' ? 'auto' : '100%',
@@ -4434,6 +5307,7 @@ export default function App() {
             {/* iOS-Autoplay-Fallback Button (ohne Play-Symbol, ohne schweres Blur) */}
             {!isDemoMode && needsCameraActivation && (
               <div
+                onPointerDown={(e) => e.stopPropagation()}
                 onClick={(e) => {
                   e.stopPropagation();
                   handleActivateCamera();
@@ -4626,32 +5500,47 @@ export default function App() {
             {/* Horizont-Wasserwaage (nur aktiv bei geöffneten Pro Controls) */}
             {proControlsOpen && <HorizonLevel angle={horizonAngle} />}
 
-            {/* Sparkle-Modus: Top HUD (EXIF Metadaten + Crop Toggle) */}
+            {/* Sparkle-Modus: Top HUD (EXIF Metadaten, Rescan & Crop Toggle) */}
             {sparkleMode && (
               <div
                 onClick={(e) => e.stopPropagation()}
-                className="absolute top-3 left-3 right-3 z-20 flex items-center justify-between pointer-events-auto"
+                onPointerDown={(e) => e.stopPropagation()}
+                className="absolute top-3 left-3 right-3 z-25 flex items-center justify-between pointer-events-auto"
               >
                 <div className="px-2.5 py-1 rounded-full bg-[#1C1C1E]/88 border border-white/10 font-mono text-[11px] tracking-wider text-white/85">
                   {exifMeta.shutter}&nbsp;&nbsp;ISO {exifMeta.iso}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setSparkleAutoCrop((prev) => !prev)}
-                  className={`px-2.5 py-1 rounded-full bg-[#1C1C1E]/88 border text-[10px] font-semibold tracking-wide transition-colors ${
-                    sparkleAutoCrop
-                      ? 'border-[#E8C547]/60 text-[#E8C547]'
-                      : 'border-white/10 text-[#8E8E93]'
-                  }`}
-                >
-                  Crop: {sparkleAutoCrop ? 'ON' : 'OFF'}
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={runSparkleScan}
+                    className="flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#1C1C1E]/88 border border-[#E8C547]/40 text-[10px] font-semibold tracking-wide text-[#E8C547] active:scale-95 transition-transform"
+                    title="Rescan composition"
+                  >
+                    <Sparkles className="w-2.5 h-2.5" strokeWidth={2.2} />
+                    <span>Rescan</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSparkleAutoCrop((prev) => !prev)}
+                    className={`px-2.5 py-1 rounded-full bg-[#1C1C1E]/88 border text-[10px] font-semibold tracking-wide transition-colors ${
+                      sparkleAutoCrop
+                        ? 'border-[#E8C547]/60 text-[#E8C547]'
+                        : 'border-white/10 text-[#8E8E93]'
+                    }`}
+                  >
+                    Crop: {sparkleAutoCrop ? 'ON' : 'OFF'}
+                  </button>
+                </div>
               </div>
             )}
 
             {/* Demo-Indikator Pill (nur wenn Sparkle-HUD nicht oben links liegt) */}
             {isDemoMode && !sparkleMode && (
-              <div className="absolute top-3 left-3 z-20 flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#1C1C1E]/88 border border-white/10">
+              <div
+                onPointerDown={(e) => e.stopPropagation()}
+                className="absolute top-3 left-3 z-20 flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#1C1C1E]/88 border border-white/10"
+              >
                 <span className="w-1.5 h-1.5 rounded-full bg-[#E8C547]" />
                 <span className="text-[10px] font-medium tracking-wider uppercase text-white/90">
                   Demo
@@ -4672,10 +5561,44 @@ export default function App() {
               </div>
             )}
 
-            {/* KI-Kompositions-Scanner: Gelber Rahmen, Führungslinie & Fadenkreuz (60 FPS GPU-Only Transform) */}
-            {sparkleMode && (
+            {/* 1. SCAN-PHASE: 500ms goldene Scan-Linien-Animation über den Sucher */}
+            {sparkleMode && sparklePhase === 'scanning' && (
+              <div className="absolute inset-0 z-20 pointer-events-none overflow-hidden">
+                <div className="w-full h-full animate-scan-sweep">
+                  <div className="w-full h-[2px] bg-[#E8C547] shadow-[0_0_16px_rgba(232,197,71,0.95)]" />
+                  <div className="w-full h-20 bg-gradient-to-b from-[#E8C547]/25 to-transparent" />
+                </div>
+              </div>
+            )}
+
+            {/* MOTIV VERLOREN: Tappbare Rescan-Meldung */}
+            {sparkleMode && sparklePhase === 'lost' && (
+              <div
+                onClick={(e) => {
+                  e.stopPropagation();
+                  runSparkleScan();
+                }}
+                onPointerDown={(e) => e.stopPropagation()}
+                className="absolute inset-0 z-20 flex items-center justify-center pointer-events-auto"
+              >
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    runSparkleScan();
+                  }}
+                  className="flex items-center gap-2 px-4 py-2 rounded-full bg-[#1C1C1E]/92 border border-[#E8C547]/60 text-xs font-medium text-[#E8C547] shadow-xl active:scale-95 transition-transform"
+                >
+                  <Sparkles className="w-3.5 h-3.5" strokeWidth={2} />
+                  <span>Subject lost – tap ✨ to rescan</span>
+                </button>
+              </div>
+            )}
+
+            {/* 2. & 3. TRACKING & GUIDANCE: Fadenkreuz exakt in Suchermitte, gestrichelte Linie & interaktiver Rahmen */}
+            {sparkleMode && sparklePhase === 'tracking' && (
               <div className="absolute inset-0 z-20 pointer-events-none">
-                {/* Gestrichelte Führungslinie von Sucher-Mitte zum optimalen Zielpunkt */}
+                {/* Gestrichelte gelbe Führungslinie von Suchermitte (50%,50%) zum Mittelpunkt des getrackten Rahmens */}
                 <svg className="w-full h-full">
                   <line
                     ref={guideLineRef}
@@ -4683,57 +5606,93 @@ export default function App() {
                     y1="50%"
                     x2="50%"
                     y2="50%"
-                    stroke={sparkleLocked ? '#4ADE80' : '#E8C547'}
+                    stroke="#E8C547"
                     strokeWidth="1.25"
                     strokeDasharray="4 4"
-                    strokeOpacity="0.85"
+                    strokeOpacity={sparkleLocked ? '0.45' : '0.9'}
+                  />
+                  {/* Mittelpunkt-Anker des getrackten Rahmens */}
+                  <circle
+                    ref={frameDotRef}
+                    cx="50%"
+                    cy="50%"
+                    r="3"
+                    fill="#E8C547"
                   />
                 </svg>
 
-                {/* Gelbes Fadenkreuz (+) am optimalen Zielpunkt — rein über GPU translate3d animiert */}
-                <div
-                  ref={crosshairRef}
-                  className="absolute top-0 left-0 will-change-transform"
-                >
-                  <svg width="16" height="16" viewBox="0 0 16 16">
+                {/* Festes Fadenkreuz (+) exakt in der Mitte des Suchers */}
+                <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none">
+                  <svg width="18" height="18" viewBox="0 0 18 18">
                     <line
-                      x1="1"
-                      y1="8"
-                      x2="15"
-                      y2="8"
-                      stroke={sparkleLocked ? '#4ADE80' : '#E8C547'}
-                      strokeWidth="1.5"
+                      x1="2"
+                      y1="9"
+                      x2="16"
+                      y2="9"
+                      stroke={sparkleLocked ? '#FFF0A6' : '#E8C547'}
+                      strokeWidth="1.6"
                       strokeLinecap="round"
                     />
                     <line
-                      x1="8"
-                      y1="1"
-                      x2="8"
-                      y2="15"
-                      stroke={sparkleLocked ? '#4ADE80' : '#E8C547'}
-                      strokeWidth="1.5"
+                      x1="9"
+                      y1="2"
+                      x2="9"
+                      y2="16"
+                      stroke={sparkleLocked ? '#FFF0A6' : '#E8C547'}
+                      strokeWidth="1.6"
                       strokeLinecap="round"
                     />
                   </svg>
                 </div>
 
-                {/* Gelber Kompositions-Rahmen — ausschließlich über GPU transform (translate3d + scale3d) animiert */}
+                {/* Gelber getrackter & manuell anpassbarer Rahmen — 60-FPS GPU translate3d */}
                 <div
                   ref={frameRef}
-                  className={`absolute inset-0 origin-top-left border-2 rounded-xl will-change-transform transition-colors duration-200 ${
-                    sparkleLocked ? 'animate-lock-pulse border-[#4ADE80]' : 'border-[#E8C547]'
+                  onPointerDown={(e) => startFrameManipulation(e, 'move')}
+                  className={`absolute top-0 left-0 pointer-events-auto cursor-move border-2 rounded-xl will-change-transform transition-colors duration-200 ${
+                    sparkleLocked
+                      ? 'animate-lock-pulse border-[#E8C547]'
+                      : 'border-[#E8C547] shadow-[0_0_16px_rgba(232,197,71,0.35)]'
                   }`}
                 >
-                  {/* Dezente Eck-Akzente */}
-                  <span className="absolute -top-0.5 -left-0.5 w-3 h-3 border-t-2 border-l-2 border-white/80 rounded-tl-md" />
-                  <span className="absolute -top-0.5 -right-0.5 w-3 h-3 border-t-2 border-r-2 border-white/80 rounded-tr-md" />
-                  <span className="absolute -bottom-0.5 -left-0.5 w-3 h-3 border-b-2 border-l-2 border-white/80 rounded-bl-md" />
-                  <span className="absolute -bottom-0.5 -right-0.5 w-3 h-3 border-b-2 border-r-2 border-white/80 rounded-br-md" />
+                  {/* 4 interaktive Ecken zum Skalieren ("Dein Rahmen") */}
+                  <button
+                    type="button"
+                    onPointerDown={(e) => startFrameManipulation(e, 'resize-nw')}
+                    aria-label="Resize top-left corner"
+                    className="absolute -top-3 -left-3 w-8 h-8 flex items-center justify-center cursor-nwse-resize touch-none"
+                  >
+                    <span className="w-3.5 h-3.5 border-t-2 border-l-2 border-white/95 rounded-tl-md" />
+                  </button>
+                  <button
+                    type="button"
+                    onPointerDown={(e) => startFrameManipulation(e, 'resize-ne')}
+                    aria-label="Resize top-right corner"
+                    className="absolute -top-3 -right-3 w-8 h-8 flex items-center justify-center cursor-nesw-resize touch-none"
+                  >
+                    <span className="w-3.5 h-3.5 border-t-2 border-r-2 border-white/95 rounded-tr-md" />
+                  </button>
+                  <button
+                    type="button"
+                    onPointerDown={(e) => startFrameManipulation(e, 'resize-sw')}
+                    aria-label="Resize bottom-left corner"
+                    className="absolute -bottom-3 -left-3 w-8 h-8 flex items-center justify-center cursor-nesw-resize touch-none"
+                  >
+                    <span className="w-3.5 h-3.5 border-b-2 border-l-2 border-white/95 rounded-bl-md" />
+                  </button>
+                  <button
+                    type="button"
+                    onPointerDown={(e) => startFrameManipulation(e, 'resize-se')}
+                    aria-label="Resize bottom-right corner"
+                    className="absolute -bottom-3 -right-3 w-8 h-8 flex items-center justify-center cursor-nwse-resize touch-none"
+                  >
+                    <span className="w-3.5 h-3.5 border-b-2 border-r-2 border-white/95 rounded-br-md" />
+                  </button>
 
                   {sparkleLocked && (
-                    <div className="absolute -top-6 left-1/2 -translate-x-1/2 flex items-center gap-1 px-2 py-0.5 rounded-full bg-black/80 border border-[#4ADE80]/60">
-                      <Check className="w-2.5 h-2.5 text-[#4ADE80]" strokeWidth={2.5} />
-                      <span className="text-[9px] font-semibold tracking-widest uppercase text-[#4ADE80]">
+                    <div className="absolute -top-6 left-1/2 -translate-x-1/2 flex items-center gap-1 px-2 py-0.5 rounded-full bg-black/85 border border-[#E8C547]/70 pointer-events-none">
+                      <Check className="w-2.5 h-2.5 text-[#E8C547]" strokeWidth={2.5} />
+                      <span className="text-[9px] font-semibold tracking-widest uppercase text-[#E8C547]">
                         LOCKED
                       </span>
                     </div>
@@ -4771,6 +5730,7 @@ export default function App() {
             {/* Unten IM Sucher schwebend: Zoom-Pill + Kamera-Wechsel (weicht sanft nach oben aus, wenn Pro Controls offen) */}
             <div
               onClick={(e) => e.stopPropagation()}
+              onPointerDown={(e) => e.stopPropagation()}
               className={`absolute left-0 right-0 z-20 px-3.5 flex items-center justify-center transition-all duration-300 ease-out ${
                 proControlsOpen ? 'bottom-[104px]' : 'bottom-3.5'
               }`}
@@ -4805,6 +5765,7 @@ export default function App() {
             {/* ================= PRO CONTROLS SLIDE-IN PANEL ================= */}
             <div
               onClick={(e) => e.stopPropagation()}
+              onPointerDown={(e) => e.stopPropagation()}
               className={`absolute bottom-0 left-0 right-0 z-30 bg-[#141416]/92 border-t border-white/10 px-3 pt-2 pb-2.5 will-change-transform transition-transform duration-300 ease-out ${
                 proControlsOpen
                   ? 'translate-y-0 opacity-100 pointer-events-auto'
@@ -4976,13 +5937,17 @@ export default function App() {
               </button>
             </div>
 
-            {/* Mitte: Großer weißer runder Auslöser (68px) mit 3px weißem Außenring und 3px schwarzem Abstand */}
+            {/* Mitte: Großer weißer runder Auslöser (68px) — erhält goldenen Leuchtring (#E8C547) bei perfektem Frame */}
             <div className="flex justify-center">
               <button
                 type="button"
                 onClick={handleShutter}
                 disabled={countdown !== null}
-                className="w-[68px] h-[68px] rounded-full border-[3px] border-white p-[3px] flex items-center justify-center active:scale-95 transition-transform disabled:opacity-60"
+                className={`w-[68px] h-[68px] rounded-full border-[3px] p-[3px] flex items-center justify-center active:scale-95 transition-all duration-300 disabled:opacity-60 ${
+                  sparkleMode && sparkleLocked
+                    ? 'border-[#E8C547] ring-2 ring-[#E8C547]/70 ring-offset-2 ring-offset-black animate-shutter-glow'
+                    : 'border-white'
+                }`}
                 aria-label="Take Photo"
               >
                 <span className="w-full h-full rounded-full bg-white block transition-transform active:scale-90" />
