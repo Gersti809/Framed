@@ -1051,37 +1051,29 @@ function HorizonLevel({ angle }) {
       <div className="relative w-44 h-8 flex items-center justify-center">
         {/* Linker & rechter Referenz-Strich (fest, waagerecht) */}
         <span
-          className={`absolute left-0 h-[1.5px] w-7 rounded-full transition-all duration-200 ${
-            isLevel
-              ? 'bg-[#E8C547] shadow-[0_0_10px_rgba(232,197,71,0.95)] opacity-100'
-              : 'bg-white/45 opacity-75'
+          className={`absolute left-0 h-[1.5px] w-7 rounded-full transition-colors duration-150 ${
+            isLevel ? 'bg-[#E8C547] opacity-100' : 'bg-white/45 opacity-75'
           }`}
         />
         <span
-          className={`absolute right-0 h-[1.5px] w-7 rounded-full transition-all duration-200 ${
-            isLevel
-              ? 'bg-[#E8C547] shadow-[0_0_10px_rgba(232,197,71,0.95)] opacity-100'
-              : 'bg-white/45 opacity-75'
+          className={`absolute right-0 h-[1.5px] w-7 rounded-full transition-colors duration-150 ${
+            isLevel ? 'bg-[#E8C547] opacity-100' : 'bg-white/45 opacity-75'
           }`}
         />
 
         {/* Rotierender mittlerer Neigungs-Balken */}
         <div
-          style={{ transform: `rotate(${-clampedAngle}deg)` }}
-          className="relative flex items-center justify-center transition-transform duration-75 ease-out"
+          style={{ transform: `translate3d(0, 0, 0) rotate(${-clampedAngle}deg)` }}
+          className="relative flex items-center justify-center will-change-transform transition-transform duration-75 ease-out"
         >
           <span
-            className={`block rounded-full transition-all duration-200 ${
-              isLevel
-                ? 'w-24 h-[2px] bg-[#E8C547] shadow-[0_0_14px_rgba(232,197,71,1)]'
-                : 'w-20 h-[1.5px] bg-[#E8C547]/75'
+            className={`block rounded-full transition-colors duration-150 ${
+              isLevel ? 'w-24 h-[2px] bg-[#E8C547]' : 'w-20 h-[1.5px] bg-[#E8C547]/75'
             }`}
           />
           <span
-            className={`absolute w-1.5 h-1.5 rounded-full transition-all duration-200 ${
-              isLevel
-                ? 'bg-[#FFF5C0] shadow-[0_0_8px_rgba(232,197,71,1)] scale-110'
-                : 'bg-[#E8C547]/80 scale-90'
+            className={`absolute w-1.5 h-1.5 rounded-full transition-transform duration-150 ${
+              isLevel ? 'bg-[#FFF5C0] scale-110' : 'bg-[#E8C547]/80 scale-90'
             }`}
           />
         </div>
@@ -3052,9 +3044,7 @@ export default function App() {
   const videoRef = useRef(null);
   const streamRef = useRef(null);
   const canvasRef = useRef(null);
-  const viewfinderCanvasRef = useRef(null);
   const demoCanvasRef = useRef(null);
-  const analysisCanvasRef = useRef(null);
   const sparkleAnalysisCanvasRef = useRef(null);
   const targetBoxRef = useRef({
     x: 0.14,
@@ -3084,14 +3074,14 @@ export default function App() {
   const noiseCanvasRef = useRef(null);
   const viewfinderRef = useRef(null);
   const focusTimeoutRef = useRef(null);
+  const shutterFlashTimeoutRef = useRef(null);
+  const countdownIntervalRef = useRef(null);
+  const cameraRequestIdRef = useRef(0);
   const isDraggingRef = useRef(false);
   const dragStartRef = useRef({ x: 0, y: 0, panX: 0, panY: 0 });
   const deviceTiltRef = useRef({ beta: null, gamma: null });
   const autoResetTimerRef = useRef(null);
   const poseFileInputRef = useRef(null);
-  const zoomScaleRef = useRef(1.15);
-  const smoothZoomRef = useRef(1.15);
-  const facingModeRef = useRef('environment');
 
   const currentAspect = ASPECT_RATIOS[aspectIndex];
   const currentZoom = ZOOM_LEVELS[zoomIndex];
@@ -3099,15 +3089,6 @@ export default function App() {
   const currentShutter = SHUTTER_STEPS[shutterIndex];
   const currentIso = ISO_STEPS[isoIndex].value;
   const currentEv = EV_STEPS[evIndex].value;
-
-  // Aktuelle Zoom- & Kamera-Werte für die rAF-Sucher-Schleife synchron halten
-  useEffect(() => {
-    zoomScaleRef.current = currentZoom.scale;
-  }, [currentZoom.scale]);
-
-  useEffect(() => {
-    facingModeRef.current = facingMode;
-  }, [facingMode]);
 
   // Sensor-Rausch-Textur einmalig für ISO 1600/3200 erzeugen
   useEffect(() => {
@@ -3160,8 +3141,10 @@ export default function App() {
     }
   }, [applyIosVideoAttributes]);
 
-  // Kamera-Stream starten & sauber aufräumen
+  // Kamera-Stream starten & sauber aufräumen (begrenzt auf 1280x720 für iPhone Safari 60 FPS)
   const startCamera = useCallback(async (mode) => {
+    const requestId = ++cameraRequestIdRef.current;
+
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
@@ -3178,11 +3161,18 @@ export default function App() {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: mode },
-          width: { ideal: 1920 },
-          height: { ideal: 1440 },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
         },
         audio: false,
       });
+
+      // Falls zwischenzeitlich gewechselt oder unmounted wurde, neuen Stream direkt freigeben
+      if (requestId !== cameraRequestIdRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+
       streamRef.current = stream;
       const video = videoRef.current;
       if (video) {
@@ -3201,6 +3191,7 @@ export default function App() {
       setCameraError(null);
       setIsDemoMode(false);
     } catch (err) {
+      if (requestId !== cameraRequestIdRef.current) return;
       setCameraError(err?.message || 'Camera access denied');
       setNeedsCameraActivation(false);
       setIsDemoMode(true);
@@ -3216,6 +3207,7 @@ export default function App() {
     if (!isDemoMode) {
       startCamera(facingMode);
     } else {
+      cameraRequestIdRef.current += 1;
       setNeedsCameraActivation(false);
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((track) => track.stop());
@@ -3227,74 +3219,13 @@ export default function App() {
     }
 
     return () => {
+      cameraRequestIdRef.current += 1;
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((track) => track.stop());
         streamRef.current = null;
       }
     };
   }, [facingMode, isDemoMode, startCamera]);
-
-  // Live-Video flüssig (object-cover + Zoom + Front-Spiegelung) auf das sichtbare Sucher-<canvas> zeichnen
-  useEffect(() => {
-    if (isDemoMode) return;
-
-    let rafId = null;
-    const renderViewfinder = () => {
-      const video = videoRef.current;
-      const canvas = viewfinderCanvasRef.current;
-
-      if (video && canvas && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
-        const rect = canvas.getBoundingClientRect();
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        const targetW = Math.max(2, Math.round(rect.width * dpr));
-        const targetH = Math.max(2, Math.round(rect.height * dpr));
-
-        if (canvas.width !== targetW || canvas.height !== targetH) {
-          canvas.width = targetW;
-          canvas.height = targetH;
-        }
-
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          smoothZoomRef.current += (zoomScaleRef.current - smoothZoomRef.current) * 0.22;
-          const zoom = smoothZoomRef.current;
-
-          const vw = video.videoWidth;
-          const vh = video.videoHeight;
-          const videoRatio = vw / vh;
-          const canvasRatio = targetW / targetH;
-
-          let cropW = vw;
-          let cropH = vh;
-          if (videoRatio > canvasRatio) {
-            cropW = vh * canvasRatio;
-          } else {
-            cropH = vw / canvasRatio;
-          }
-
-          cropW /= zoom;
-          cropH /= zoom;
-          const sx = (vw - cropW) / 2;
-          const sy = (vh - cropH) / 2;
-
-          ctx.save();
-          if (facingModeRef.current === 'user') {
-            ctx.translate(targetW, 0);
-            ctx.scale(-1, 1);
-          }
-          ctx.drawImage(video, sx, sy, cropW, cropH, 0, 0, targetW, targetH);
-          ctx.restore();
-        }
-      }
-
-      rafId = requestAnimationFrame(renderViewfinder);
-    };
-
-    rafId = requestAnimationFrame(renderViewfinder);
-    return () => {
-      if (rafId !== null) cancelAnimationFrame(rafId);
-    };
-  }, [isDemoMode]);
 
   // Interaktives Demo-Canvas rendern, wenn Demo-Modus aktiv ist
   useEffect(() => {
@@ -3317,8 +3248,13 @@ export default function App() {
       const beta = typeof e.beta === 'number' ? e.beta : null;
       const gamma = typeof e.gamma === 'number' ? e.gamma : null;
       deviceTiltRef.current = { beta, gamma };
-      if (gamma !== null) {
-        setHorizonAngle((prev) => prev + (gamma - prev) * 0.25);
+      // State-Update nur wenn Pro Controls offen sind und sich der Winkel merklich ändert
+      if (proControlsOpen && gamma !== null) {
+        setHorizonAngle((prev) => {
+          const next = prev + (gamma - prev) * 0.25;
+          const quantized = Math.round(next * 2) / 2;
+          return Math.abs(quantized - prev) >= 0.5 ? quantized : prev;
+        });
       }
     };
 
@@ -3326,7 +3262,7 @@ export default function App() {
     return () => window.removeEventListener('deviceorientation', handleOrientation);
   }, [sparkleMode, proControlsOpen]);
 
-  // KI-Kompositions-Scanner: Schnelle Offscreen-Analyse (48x64px, alle 90ms) -> schreibt nur in targetBoxRef (kein React-State-Lag)
+  // KI-Kompositions-Scanner: Entschlackte Offscreen-Analyse (24x32px, 250ms) — läuft NUR wenn Sparkle aktiv ist (sonst 0% CPU)
   useEffect(() => {
     if (!sparkleMode) {
       setSparkleLocked(false);
@@ -3341,9 +3277,15 @@ export default function App() {
 
     if (!sparkleAnalysisCanvasRef.current) {
       const offscreen = document.createElement('canvas');
-      offscreen.width = 48;
-      offscreen.height = 64;
+      offscreen.width = 24;
+      offscreen.height = 32;
       sparkleAnalysisCanvasRef.current = offscreen;
+    } else if (
+      sparkleAnalysisCanvasRef.current.width !== 24 ||
+      sparkleAnalysisCanvasRef.current.height !== 32
+    ) {
+      sparkleAnalysisCanvasRef.current.width = 24;
+      sparkleAnalysisCanvasRef.current.height = 32;
     }
 
     const DEADZONE = 0.03; // Änderungen unter 3% ignorieren -> kein Zittern bei ruhiger Hand
@@ -3366,7 +3308,7 @@ export default function App() {
         ctx.drawImage(sourceEl, 0, 0, w, h);
         const { data } = ctx.getImageData(0, 0, w, h);
 
-        // Graustufen-Puffer & durchschnittliche Helligkeit für Live-EXIF
+        // Graustufen-Puffer & durchschnittliche Helligkeit für Live-EXIF (nur 768 Pixel)
         const gray = new Float32Array(w * h);
         let lumSum = 0;
         for (let i = 0; i < w * h; i++) {
@@ -3387,9 +3329,9 @@ export default function App() {
           );
         }
 
-        // 8x10 Grid auf 48x64px: extrem schnelle Sobel-Kantenenergie pro Zelle
-        const cols = 8;
-        const rows = 10;
+        // 6x8 Grid auf 24x32px: ultraleichte Sobel-Kantenenergie pro 4x4-Zelle
+        const cols = 6;
+        const rows = 8;
         const cellW = w / cols;
         const cellH = h / rows;
         const energies = new Float32Array(cols * rows);
@@ -3400,9 +3342,9 @@ export default function App() {
           for (let gx = 0; gx < cols; gx++) {
             let cellSum = 0;
             const x0 = Math.max(1, Math.floor(gx * cellW));
-            const x1 = Math.min(w - 2, Math.floor((gx + 1) * cellW));
+            const x1 = Math.min(w - 1, Math.floor((gx + 1) * cellW));
             const y0 = Math.max(1, Math.floor(gy * cellH));
-            const y1 = Math.min(h - 2, Math.floor((gy + 1) * cellH));
+            const y1 = Math.min(h - 1, Math.floor((gy + 1) * cellH));
 
             for (let y = y0; y < y1; y++) {
               for (let x = x0; x < x1; x++) {
@@ -3543,14 +3485,15 @@ export default function App() {
     };
 
     analyzeFrame();
-    const timer = setInterval(analyzeFrame, 90);
+    const timer = setInterval(analyzeFrame, 250);
     return () => clearInterval(timer);
   }, [sparkleMode, isDemoMode, isAutoPro]);
 
-  // 60/120-FPS LERP-Animation & direktes DOM-Update (ohne React Re-Renders)
+  // 60/120-FPS GPU-LERP-Animation: ausschließlich transform: translate3d/scale3d, KEIN setState im Loop
   useEffect(() => {
     if (!sparkleMode) return;
 
+    let active = true;
     let rafId = null;
 
     const applyBoxToDom = () => {
@@ -3563,20 +3506,17 @@ export default function App() {
 
       const current = currentBoxRef.current;
 
+      // Ausschließlich GPU-Compositor transform (kein top/left/width/height Layout-Thrashing)
       if (frameRef.current) {
         const px = current.x * cw;
         const py = current.y * ch;
-        const pw = current.width * cw;
-        const ph = current.height * ch;
-        frameRef.current.style.transform = `translate3d(${px.toFixed(2)}px, ${py.toFixed(2)}px, 0)`;
-        frameRef.current.style.width = `${pw.toFixed(2)}px`;
-        frameRef.current.style.height = `${ph.toFixed(2)}px`;
+        frameRef.current.style.transform = `translate3d(${px.toFixed(2)}px, ${py.toFixed(2)}px, 0) scale3d(${current.width.toFixed(4)}, ${current.height.toFixed(4)}, 1)`;
       }
 
       if (crosshairRef.current) {
-        const tx = current.targetX * cw;
-        const ty = current.targetY * ch;
-        crosshairRef.current.style.transform = `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0) translate(-50%, -50%)`;
+        const tx = current.targetX * cw - 8;
+        const ty = current.targetY * ch - 8;
+        crosshairRef.current.style.transform = `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0)`;
       }
 
       if (guideLineRef.current) {
@@ -3589,23 +3529,41 @@ export default function App() {
     applyBoxToDom();
 
     const animateFrame = () => {
+      if (!active) return;
+
       const target = targetBoxRef.current;
       const current = currentBoxRef.current;
 
-      // Butterweiches LERP-Gleiten in jedem Display-Frame
-      current.x += (target.x - current.x) * 0.12;
-      current.y += (target.y - current.y) * 0.12;
-      current.width += (target.width - current.width) * 0.12;
-      current.height += (target.height - current.height) * 0.12;
-      current.targetX += (target.targetX - current.targetX) * 0.12;
-      current.targetY += (target.targetY - current.targetY) * 0.12;
+      const dx = target.x - current.x;
+      const dy = target.y - current.y;
+      const dw = target.width - current.width;
+      const dh = target.height - current.height;
+      const dtx = target.targetX - current.targetX;
+      const dty = target.targetY - current.targetY;
 
-      applyBoxToDom();
+      if (
+        Math.abs(dx) > 0.0004 ||
+        Math.abs(dy) > 0.0004 ||
+        Math.abs(dw) > 0.0004 ||
+        Math.abs(dh) > 0.0004 ||
+        Math.abs(dtx) > 0.0004 ||
+        Math.abs(dty) > 0.0004
+      ) {
+        current.x += dx * 0.12;
+        current.y += dy * 0.12;
+        current.width += dw * 0.12;
+        current.height += dh * 0.12;
+        current.targetX += dtx * 0.12;
+        current.targetY += dty * 0.12;
+        applyBoxToDom();
+      }
+
       rafId = requestAnimationFrame(animateFrame);
     };
 
     rafId = requestAnimationFrame(animateFrame);
     return () => {
+      active = false;
       if (rafId !== null) cancelAnimationFrame(rafId);
     };
   }, [sparkleMode]);
@@ -3617,82 +3575,14 @@ export default function App() {
     }
   }, [isAutoPro, currentShutter, currentIso]);
 
-  // Live-Pose-Matching im Sucher: prüft Kanten-/Subjekt-Ausrichtung im Pose-Rahmen
+  // Pose-Status-Anzeige ohne Offscreen-Canvas-Analyse (0% CPU-Last außerhalb des Sparkle-Modus)
   useEffect(() => {
     if (!activePose || sparkleMode) {
       setPoseMatched(false);
       return;
     }
-
-    if (!analysisCanvasRef.current) {
-      const offscreen = document.createElement('canvas');
-      offscreen.width = 96;
-      offscreen.height = 128;
-      analysisCanvasRef.current = offscreen;
-    }
-
     setStatusMessage('Match the pose');
-
-    const checkPoseAlignment = () => {
-      const sourceEl =
-        !isDemoMode && videoRef.current && videoRef.current.readyState >= 2
-          ? videoRef.current
-          : demoCanvasRef.current;
-      if (!sourceEl) return;
-
-      const offscreen = analysisCanvasRef.current;
-      const w = offscreen.width;
-      const h = offscreen.height;
-      const ctx = offscreen.getContext('2d', { willReadFrequently: true });
-      if (!ctx) return;
-
-      try {
-        ctx.drawImage(sourceEl, 0, 0, w, h);
-        const { data } = ctx.getImageData(0, 0, w, h);
-        const gray = new Float32Array(w * h);
-        for (let i = 0; i < w * h; i++) {
-          const p = i * 4;
-          gray[i] = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
-        }
-
-        // Schwerpunkt der Kontrast-Kanten im Pose-Rahmen bestimmen
-        let wx = 0;
-        let wy = 0;
-        let total = 0;
-        const xStart = Math.floor(w * 0.12);
-        const xEnd = Math.floor(w * 0.88);
-        const yStart = Math.floor(h * 0.1);
-        const yEnd = Math.floor(h * 0.88);
-
-        for (let y = yStart; y < yEnd; y += 2) {
-          for (let x = xStart; x < xEnd; x += 2) {
-            const idx = y * w + x;
-            const gx = Math.abs(gray[idx + 1] - gray[idx - 1]);
-            const gy = Math.abs(gray[idx + w] - gray[idx - w]);
-            const mag = gx + gy;
-            if (mag > 26) {
-              wx += (x / w) * mag;
-              wy += (y / h) * mag;
-              total += mag;
-            }
-          }
-        }
-
-        const cx = total > 0 ? wx / total : 0.5;
-        const cy = total > 0 ? wy / total : 0.5;
-        const distFromCenter = Math.hypot(cx - 0.5, cy - 0.5);
-        const isMatched = total > 3200 && distFromCenter < 0.115;
-
-        setPoseMatched(isMatched);
-        setStatusMessage(isMatched ? "That's the pose. Shoot." : 'Match the pose');
-      } catch {
-        // Fallback bei nicht-lesbarem Frame
-      }
-    };
-
-    const timer = setInterval(checkPoseAlignment, 450);
-    return () => clearInterval(timer);
-  }, [activePose, sparkleMode, isDemoMode]);
+  }, [activePose, sparkleMode]);
 
   // Pose aus der Bibliothek auswählen
   const handleSelectPose = (pose) => {
@@ -3822,6 +3712,9 @@ export default function App() {
   useEffect(() => {
     return () => {
       if (autoResetTimerRef.current) clearInterval(autoResetTimerRef.current);
+      if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current);
+      if (focusTimeoutRef.current) clearTimeout(focusTimeoutRef.current);
+      if (shutterFlashTimeoutRef.current) clearTimeout(shutterFlashTimeoutRef.current);
     };
   }, []);
 
@@ -3855,7 +3748,8 @@ export default function App() {
   const capturePhoto = useCallback(() => {
     triggerHaptic(10);
     setShutterFlash(true);
-    setTimeout(() => setShutterFlash(false), 160);
+    if (shutterFlashTimeoutRef.current) clearTimeout(shutterFlashTimeoutRef.current);
+    shutterFlashTimeoutRef.current = setTimeout(() => setShutterFlash(false), 160);
 
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -4022,13 +3916,15 @@ export default function App() {
     setCountdown(remaining);
     setStatusMessage(`Timer active — ${remaining}s`);
 
-    const interval = setInterval(() => {
+    if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current);
+    countdownIntervalRef.current = setInterval(() => {
       remaining -= 1;
       if (remaining > 0) {
         setCountdown(remaining);
         setStatusMessage(`Timer active — ${remaining}s`);
       } else {
-        clearInterval(interval);
+        clearInterval(countdownIntervalRef.current);
+        countdownIntervalRef.current = null;
         setCountdown(null);
         capturePhoto();
       }
@@ -4152,8 +4048,8 @@ export default function App() {
         .font-serif-framed { font-family: 'Instrument Serif', Georgia, serif; }
         .font-sans-ui { font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif; }
         @keyframes lockPulse {
-          0%, 100% { box-shadow: 0 0 18px rgba(74, 222, 128, 0.55); border-color: #4ADE80; }
-          50% { box-shadow: 0 0 28px rgba(232, 197, 71, 0.75); border-color: #E8C547; }
+          0%, 100% { border-color: #4ADE80; opacity: 1; }
+          50% { border-color: #E8C547; opacity: 0.78; }
         }
         .animate-lock-pulse {
           animation: lockPulse 1.1s ease-in-out infinite;
@@ -4184,18 +4080,6 @@ export default function App() {
 
       {/* Verstecktes Canvas für Foto-Capture */}
       <canvas ref={canvasRef} className="hidden" />
-
-      {/* Komplett verstecktes <video>-Element (kein display:none, kein nativer iOS-Play-Button) */}
-      <video
-        ref={videoRef}
-        autoPlay
-        playsInline
-        muted
-        controls={false}
-        onPlay={() => setNeedsCameraActivation(false)}
-        onPlaying={() => setNeedsCameraActivation(false)}
-        className="fixed opacity-0 pointer-events-none w-[1px] h-[1px] -z-50"
-      />
 
       {/* Versteckter File-Input für "Copy a pose" */}
       <input
@@ -4527,27 +4411,34 @@ export default function App() {
               width: currentAspect.id === '16:9' ? 'auto' : '100%',
               height: currentAspect.id === '16:9' ? '100%' : 'auto',
             }}
-            className="relative max-w-full max-h-full bg-[#111111] rounded-2xl overflow-hidden shadow-2xl border border-white/10 transition-all duration-300"
+            className="relative max-w-full max-h-full bg-[#111111] rounded-2xl overflow-hidden border border-white/10 transition-all duration-300"
           >
-            {/* Live-Kamera als sichtbares <canvas> (ersetzt <video>, 100% ohne iOS-Play-Button) */}
+            {/* Nativer Hardware-beschleunigter Live-Video-Sucher (ohne Canvas-rAF-Schleife) */}
             {!isDemoMode && (
-              <canvas
-                ref={viewfinderCanvasRef}
+              <video
+                ref={videoRef}
+                autoPlay
+                playsInline
+                muted
+                controls={false}
+                onPlay={() => setNeedsCameraActivation(false)}
+                onPlaying={() => setNeedsCameraActivation(false)}
                 style={{
                   filter: getFilterString(),
+                  transform: `${facingMode === 'user' ? 'scaleX(-1) ' : ''}scale(${currentZoom.scale}) translate3d(0, 0, 0)`,
                 }}
-                className="w-full h-full object-cover pointer-events-none"
+                className="w-full h-full object-cover pointer-events-none will-change-transform transition-transform duration-200 ease-out"
               />
             )}
 
-            {/* iOS-Autoplay-Fallback Button (ohne Play-Symbol) */}
+            {/* iOS-Autoplay-Fallback Button (ohne Play-Symbol, ohne schweres Blur) */}
             {!isDemoMode && needsCameraActivation && (
               <div
                 onClick={(e) => {
                   e.stopPropagation();
                   handleActivateCamera();
                 }}
-                className="absolute inset-0 z-30 flex items-center justify-center bg-black/45 backdrop-blur-[2px] cursor-pointer"
+                className="absolute inset-0 z-30 flex items-center justify-center bg-black/55 cursor-pointer"
               >
                 <button
                   type="button"
@@ -4555,7 +4446,7 @@ export default function App() {
                     e.stopPropagation();
                     handleActivateCamera();
                   }}
-                  className="px-5 py-2.5 rounded-full bg-black/90 border border-white/20 text-white text-xs font-medium tracking-wide shadow-xl active:scale-95 transition-all duration-200"
+                  className="px-5 py-2.5 rounded-full bg-black/90 border border-white/20 text-white text-xs font-medium tracking-wide active:scale-95 transition-transform duration-200"
                 >
                   Kamera aktivieren
                 </button>
@@ -4570,9 +4461,9 @@ export default function App() {
                 height={960}
                 style={{
                   filter: getFilterString(),
-                  transform: `scale(${currentZoom.scale})`,
+                  transform: `scale(${currentZoom.scale}) translate3d(0, 0, 0)`,
                 }}
-                className="w-full h-full object-cover transition-transform duration-300 ease-out cursor-grab active:cursor-grabbing"
+                className="w-full h-full object-cover will-change-transform transition-transform duration-300 ease-out cursor-grab active:cursor-grabbing"
               />
             )}
 
@@ -4608,10 +4499,8 @@ export default function App() {
                 <div className="absolute inset-0 z-[15] pointer-events-none flex items-center justify-center">
                   {/* Gelber Kompositions-Rahmen um die Pose */}
                   <div
-                    className={`relative w-[84%] h-[78%] -mt-3 border-2 rounded-xl flex items-center justify-center p-2 transition-all duration-300 ${
-                      poseMatched
-                        ? 'animate-lock-pulse border-[#4ADE80]'
-                        : 'border-[#E8C547] shadow-[0_0_18px_rgba(232,197,71,0.45)]'
+                    className={`relative w-[84%] h-[78%] -mt-3 border-2 rounded-xl flex items-center justify-center p-2 transition-colors duration-200 ${
+                      poseMatched ? 'animate-lock-pulse border-[#4ADE80]' : 'border-[#E8C547]'
                     }`}
                   >
                     {/* Eck-Akzente */}
@@ -4621,7 +4510,7 @@ export default function App() {
                     <span className="absolute -bottom-0.5 -right-0.5 w-3 h-3 border-b-2 border-r-2 border-white/85 rounded-br-md" />
 
                     {poseMatched && (
-                      <div className="absolute -top-6 left-1/2 -translate-x-1/2 flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#4ADE80]/20 border border-[#4ADE80]/60 backdrop-blur-md">
+                      <div className="absolute -top-6 left-1/2 -translate-x-1/2 flex items-center gap-1 px-2 py-0.5 rounded-full bg-black/80 border border-[#4ADE80]/60">
                         <Check className="w-2.5 h-2.5 text-[#4ADE80]" strokeWidth={2.5} />
                         <span className="text-[9px] font-semibold tracking-widest uppercase text-[#4ADE80]">
                           MATCHED
@@ -4641,7 +4530,7 @@ export default function App() {
                         <img
                           src={activePose.imageUrl}
                           alt={activePose.name}
-                          className="max-w-full max-h-full object-contain drop-shadow-[0_2px_10px_rgba(0,0,0,0.45)]"
+                          className="max-w-full max-h-full object-contain"
                         />
                       ) : (
                         <MannequinPoseSvg
@@ -4662,7 +4551,7 @@ export default function App() {
                     sparkleMode ? 'top-12' : 'top-3'
                   }`}
                 >
-                  <div className="flex items-center gap-1 px-1.5 py-1 rounded-full bg-[#1C1C1E]/80 backdrop-blur-md border border-white/10">
+                  <div className="flex items-center gap-1 px-1.5 py-1 rounded-full bg-[#1C1C1E]/90 border border-white/10">
                     <span className="pl-1.5 pr-1 text-[10px] font-medium text-[#E8C547] max-w-[92px] truncate">
                       {activePose.name}
                     </span>
@@ -4714,7 +4603,7 @@ export default function App() {
 
                   {/* Ausklappbarer Opacity-Slider */}
                   {showPoseOpacitySlider && (
-                    <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#1C1C1E]/90 backdrop-blur-md border border-white/10 shadow-lg touch-auto">
+                    <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#1C1C1E]/95 border border-white/10 touch-auto">
                       <span className="text-[10px] font-mono text-[#8E8E93]">
                         {Math.round(poseOpacity * 100)}%
                       </span>
@@ -4743,13 +4632,13 @@ export default function App() {
                 onClick={(e) => e.stopPropagation()}
                 className="absolute top-3 left-3 right-3 z-20 flex items-center justify-between pointer-events-auto"
               >
-                <div className="px-2.5 py-1 rounded-full bg-[#1C1C1E]/80 backdrop-blur-md border border-white/10 font-mono text-[11px] tracking-wider text-white/85">
+                <div className="px-2.5 py-1 rounded-full bg-[#1C1C1E]/88 border border-white/10 font-mono text-[11px] tracking-wider text-white/85">
                   {exifMeta.shutter}&nbsp;&nbsp;ISO {exifMeta.iso}
                 </div>
                 <button
                   type="button"
                   onClick={() => setSparkleAutoCrop((prev) => !prev)}
-                  className={`px-2.5 py-1 rounded-full bg-[#1C1C1E]/80 backdrop-blur-md border text-[10px] font-semibold tracking-wide transition-colors ${
+                  className={`px-2.5 py-1 rounded-full bg-[#1C1C1E]/88 border text-[10px] font-semibold tracking-wide transition-colors ${
                     sparkleAutoCrop
                       ? 'border-[#E8C547]/60 text-[#E8C547]'
                       : 'border-white/10 text-[#8E8E93]'
@@ -4762,7 +4651,7 @@ export default function App() {
 
             {/* Demo-Indikator Pill (nur wenn Sparkle-HUD nicht oben links liegt) */}
             {isDemoMode && !sparkleMode && (
-              <div className="absolute top-3 left-3 z-20 flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#1C1C1E]/80 backdrop-blur-md border border-white/10">
+              <div className="absolute top-3 left-3 z-20 flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#1C1C1E]/88 border border-white/10">
                 <span className="w-1.5 h-1.5 rounded-full bg-[#E8C547]" />
                 <span className="text-[10px] font-medium tracking-wider uppercase text-white/90">
                   Demo
@@ -4783,7 +4672,7 @@ export default function App() {
               </div>
             )}
 
-            {/* KI-Kompositions-Scanner: Gelber Rahmen, Führungslinie & Fadenkreuz (60–120 FPS Direct DOM) */}
+            {/* KI-Kompositions-Scanner: Gelber Rahmen, Führungslinie & Fadenkreuz (60 FPS GPU-Only Transform) */}
             {sparkleMode && (
               <div className="absolute inset-0 z-20 pointer-events-none">
                 {/* Gestrichelte Führungslinie von Sucher-Mitte zum optimalen Zielpunkt */}
@@ -4801,7 +4690,7 @@ export default function App() {
                   />
                 </svg>
 
-                {/* Gelbes Fadenkreuz (+) am optimalen Zielpunkt — direkt über Ref animiert */}
+                {/* Gelbes Fadenkreuz (+) am optimalen Zielpunkt — rein über GPU translate3d animiert */}
                 <div
                   ref={crosshairRef}
                   className="absolute top-0 left-0 will-change-transform"
@@ -4828,13 +4717,11 @@ export default function App() {
                   </svg>
                 </div>
 
-                {/* Gelber Kompositions-Rahmen — direkt über Ref (translate3d, width, height) animiert */}
+                {/* Gelber Kompositions-Rahmen — ausschließlich über GPU transform (translate3d + scale3d) animiert */}
                 <div
                   ref={frameRef}
-                  className={`absolute top-0 left-0 border-2 rounded-xl will-change-transform transition-colors duration-200 ${
-                    sparkleLocked
-                      ? 'animate-lock-pulse border-[#4ADE80]'
-                      : 'border-[#E8C547] shadow-[0_0_18px_rgba(232,197,71,0.45)]'
+                  className={`absolute inset-0 origin-top-left border-2 rounded-xl will-change-transform transition-colors duration-200 ${
+                    sparkleLocked ? 'animate-lock-pulse border-[#4ADE80]' : 'border-[#E8C547]'
                   }`}
                 >
                   {/* Dezente Eck-Akzente */}
@@ -4844,7 +4731,7 @@ export default function App() {
                   <span className="absolute -bottom-0.5 -right-0.5 w-3 h-3 border-b-2 border-r-2 border-white/80 rounded-br-md" />
 
                   {sparkleLocked && (
-                    <div className="absolute -top-6 left-1/2 -translate-x-1/2 flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#4ADE80]/20 border border-[#4ADE80]/60 backdrop-blur-md">
+                    <div className="absolute -top-6 left-1/2 -translate-x-1/2 flex items-center gap-1 px-2 py-0.5 rounded-full bg-black/80 border border-[#4ADE80]/60">
                       <Check className="w-2.5 h-2.5 text-[#4ADE80]" strokeWidth={2.5} />
                       <span className="text-[9px] font-semibold tracking-widest uppercase text-[#4ADE80]">
                         LOCKED
@@ -4869,8 +4756,8 @@ export default function App() {
 
             {/* Timer Countdown Overlay */}
             {countdown !== null && (
-              <div className="absolute inset-0 z-30 flex items-center justify-center bg-black/25 backdrop-blur-[1px]">
-                <span className="font-serif-framed text-8xl text-white drop-shadow-[0_4px_24px_rgba(0,0,0,0.8)]">
+              <div className="absolute inset-0 z-30 flex items-center justify-center bg-black/35">
+                <span className="font-serif-framed text-8xl text-white">
                   {countdown}
                 </span>
               </div>
@@ -4888,13 +4775,13 @@ export default function App() {
                 proControlsOpen ? 'bottom-[104px]' : 'bottom-3.5'
               }`}
             >
-              <div className="flex items-center gap-0.5 px-1.5 py-1 rounded-full bg-[#1C1C1E]/80 backdrop-blur-md border border-white/10">
+              <div className="flex items-center gap-0.5 px-1.5 py-1 rounded-full bg-[#1C1C1E]/88 border border-white/10">
                 {ZOOM_LEVELS.map((z, idx) => (
                   <button
                     key={z.label}
                     type="button"
                     onClick={() => setZoomIndex(idx)}
-                    className={`min-w-[34px] h-7 px-1.5 rounded-full text-[11px] font-medium transition-all ${
+                    className={`min-w-[34px] h-7 px-1.5 rounded-full text-[11px] font-medium transition-colors ${
                       zoomIndex === idx
                         ? 'bg-white/15 text-[#E8C547] font-semibold'
                         : 'text-white/80 hover:text-white'
@@ -4908,7 +4795,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={toggleCamera}
-                className="absolute right-3.5 w-9 h-9 rounded-full bg-[#1C1C1E]/80 backdrop-blur-md border border-white/10 flex items-center justify-center text-white/90 hover:text-[#E8C547] active:scale-95 transition-all"
+                className="absolute right-3.5 w-9 h-9 rounded-full bg-[#1C1C1E]/88 border border-white/10 flex items-center justify-center text-white/90 hover:text-[#E8C547] active:scale-95 transition-transform"
                 aria-label="Switch Camera"
               >
                 <RefreshCw className="w-4 h-4" strokeWidth={1.8} />
@@ -4918,7 +4805,7 @@ export default function App() {
             {/* ================= PRO CONTROLS SLIDE-IN PANEL ================= */}
             <div
               onClick={(e) => e.stopPropagation()}
-              className={`absolute bottom-0 left-0 right-0 z-30 bg-[#1C1C1E]/82 backdrop-blur-md border-t border-white/10 px-3 pt-2 pb-2.5 transition-all duration-300 ease-out ${
+              className={`absolute bottom-0 left-0 right-0 z-30 bg-[#141416]/92 border-t border-white/10 px-3 pt-2 pb-2.5 will-change-transform transition-transform duration-300 ease-out ${
                 proControlsOpen
                   ? 'translate-y-0 opacity-100 pointer-events-auto'
                   : 'translate-y-full opacity-0 pointer-events-none'
