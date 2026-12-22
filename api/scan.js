@@ -18,7 +18,7 @@ Apply strict professional photography composition principles:
 Return ONLY valid JSON matching the schema:
 - x, y: Top-left corner of the ideal crop box (normalized 0.0 to 1.0, where 0.0 is left/top and 1.0 is right/bottom).
 - width, height: Size of the ideal crop box (normalized 0.18 to 0.94), ensuring x + width <= 0.98 and y + height <= 0.98.
-- subjectLabel: Short, concise English name of the detected main subject in all lowercase (2 to 4 words, e.g. "orange lifebuoy ring", "palm tree silhouette", "vintage car headlight").
+- subjectLabel: Short, concise, CONCRETE English name of the exact physical object or subject you see in all lowercase (2 to 4 words, e.g. "red amaryllis flower", "green glass vase", "paulaner spezi can", "orange lifebuoy ring"). STRICTLY FORBIDDEN generic labels: NEVER use "main focal subject", "focal subject", "focal point", "object", "subject", "scene", "center", "item", "thing", or "composition". Always name the real, specific thing visible in the photo.
 - recommendedZoom: Exact decimal number between 0.5 and 5.0 (e.g. 2.2) needed to frame the subject perfectly full-frame without clipping.
 - tip: One ultra-concise, inspiring, actionable composition tip (max 6 words, English, e.g. "Frame the palm against the sky" or "Place horizon on lower third").`;
 
@@ -43,19 +43,26 @@ const RESPONSE_SCHEMA = {
     },
     subjectLabel: {
       type: 'STRING',
-      description: 'Short, concise lowercase English name for the detected main subject (2-4 words, e.g. "orange lifebuoy ring")',
+      description: 'Concrete, specific lowercase English name of the exact visible subject (2-4 words, e.g. "red amaryllis flower", "green glass vase"). Never use generic words like "main focal subject", "object", "scene", or "center".',
     },
     recommendedZoom: {
-      type: 'NUMBER',
-      description: 'Exact decimal zoom factor between 0.5 and 5.0 (e.g. 2.2) needed to frame the subject perfectly',
-    },
-    tip: {
-      type: 'STRING',
-      description: 'Short, actionable composition tip (max 6 words)',
-    },
-  },
-  required: ['x', 'y', 'width', 'height', 'subjectLabel', 'recommendedZoom', 'tip'],
-};
+const BANNED_GENERIC_LABELS = new Set([
+  'main focal subject',
+  'focal subject',
+  'focal point',
+  'main subject',
+  'subject',
+  'object',
+  'main object',
+  'scene',
+  'center',
+  'centre',
+  'item',
+  'thing',
+  'composition',
+  'photo',
+  'image',
+]);
 
 // Begrenzt und bereinigt die zurückgegebenen Koordinaten serverseitig
 function sanitizeResult(raw) {
@@ -81,7 +88,10 @@ function sanitizeResult(raw) {
           .replace(/[^a-z0-9\s-]/g, '')
           .replace(/\s+/g, ' ')
       : '';
-  const subjectLabel = rawLabel.length > 0 ? rawLabel.slice(0, 48) : 'main focal subject';
+  const subjectLabel =
+    rawLabel.length > 0 && !BANNED_GENERIC_LABELS.has(rawLabel)
+      ? rawLabel.slice(0, 48)
+      : '';
 
   const parsedZoom = Number(raw?.recommendedZoom);
   const fallbackZoom = Math.min(5.0, Math.max(0.5, 0.85 / Math.max(width, height)));
