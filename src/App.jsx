@@ -31,14 +31,37 @@ const ASPECT_RATIOS = [
   { id: '16:9', label: '16:9', ratio: 9 / 16 }, // Vertikal 9:16 im Mobile-Sucher, Label 16:9
 ];
 
-// Zoom-Stufen mit CSS-Skalierungsfaktor
-const ZOOM_LEVELS = [
-  { label: '.5x', value: 0.5, scale: 1.0 },
-  { label: '1x', value: 1, scale: 1.15 },
-  { label: '2x', value: 2, scale: 1.55 },
-  { label: '4x', value: 4, scale: 2.25 },
-  { label: '8x', value: 8, scale: 3.1 },
-];
+// 4 Haupt-Zoom-Stufen für die runden Buttons unter dem Sucher (.5x, 1x, 2x, 5x)
+const ZOOM_PRESETS = [0.5, 1, 2, 5];
+
+// Formatiert Zoom-Werte (".5x", "1x", "2x", "5x" bzw. dynamische Dezimalwerte wie "2.2x")
+function formatZoomLabel(val) {
+  if (Math.abs(val - 0.5) < 0.04) return '.5x';
+  const roundedInt = Math.round(val);
+  if (Math.abs(val - roundedInt) < 0.04) return `${roundedInt}x`;
+  return `${val.toFixed(1)}x`;
+}
+
+// Findet den nächstgelegenen Preset-Slot für einen dynamischen Zoom-Wert (z. B. 2.2x → Slot 2x)
+function getClosestZoomPresetIndex(val) {
+  let bestIdx = 1;
+  let bestDist = Infinity;
+  for (let i = 0; i < ZOOM_PRESETS.length; i++) {
+    const d = Math.abs(ZOOM_PRESETS[i] - val);
+    if (d < bestDist) {
+      bestDist = d;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
+
+// Dynamische Kleinbild-Brennweite aus aktivem Zoom (1x = 24mm, 2.2x = 51mm, 5x = 120mm)
+function computeFocalLengthMm(zoomVal) {
+  if (Math.abs(zoomVal - 0.5) < 0.05) return 13;
+  if (Math.abs(zoomVal - 2.2) < 0.05) return 51;
+  return Math.max(13, Math.round(zoomVal * 24));
+}
 
 // Posen-Overlay-Modi
 const POSE_MODES = [
@@ -1593,6 +1616,7 @@ const FILM_LOOKS = [
 
 const FRAME_OPTIONS = [
   { id: 'none', label: 'None' },
+  { id: 'gallery-exif', label: 'Gallery EXIF' },
   { id: 'thin-white', label: 'Thin White' },
   { id: 'polaroid', label: 'Polaroid' },
   { id: 'film-strip', label: 'Film Strip' },
@@ -1631,7 +1655,15 @@ function clampByte(v) {
 }
 
 // Rendert das Foto inkl. Look, Adjust-Reglern, Film-Effekten, Datumsstempel und Rahmen auf ein HTML5-Canvas
-function renderAnalogFilmToCanvas(targetCanvas, sourceImg, editState, dateStr, grainCanvas, maxEdge = 760) {
+function renderAnalogFilmToCanvas(
+  targetCanvas,
+  sourceImg,
+  editState,
+  dateStr,
+  grainCanvas,
+  maxEdge = 760,
+  exifInfo = null
+) {
   if (!targetCanvas || !sourceImg) return;
   const ctx = targetCanvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) return;
@@ -1649,7 +1681,13 @@ function renderAnalogFilmToCanvas(targetCanvas, sourceImg, editState, dateStr, g
   let padLeft = 0;
   let padRight = 0;
 
-  if (editState.frame === 'thin-white') {
+  if (editState.frame === 'gallery-exif') {
+    const side = Math.max(8, Math.round(shortSide * 0.075));
+    padTop = side;
+    padLeft = side;
+    padRight = side;
+    padBottom = Math.max(24, Math.round(shortSide * 0.175));
+  } else if (editState.frame === 'thin-white') {
     const border = Math.max(4, Math.round(shortSide * 0.036));
     padTop = border;
     padBottom = border;
@@ -1676,7 +1714,7 @@ function renderAnalogFilmToCanvas(targetCanvas, sourceImg, editState, dateStr, g
   targetCanvas.height = totalH;
 
   // Hintergrund je nach Rahmen zeichnen
-  if (editState.frame === 'thin-white') {
+  if (editState.frame === 'gallery-exif' || editState.frame === 'thin-white') {
     ctx.fillStyle = '#FFFFFF';
     ctx.fillRect(0, 0, totalW, totalH);
   } else if (editState.frame === 'polaroid') {
@@ -1894,8 +1932,65 @@ function renderAnalogFilmToCanvas(targetCanvas, sourceImg, editState, dateStr, g
   // Fertiges Bild in den Rahmen setzen
   ctx.drawImage(workCanvas, padLeft, padTop, imgW, imgH);
 
-  // Zusätzliche authentische Rahmen-Details (Polaroid-Schatten / 35mm Film-Strip-Perforation)
-  if (editState.frame === 'polaroid') {
+  // Zusätzliche authentische Rahmen-Details (Gallery EXIF / Polaroid / 35mm Film-Strip)
+  if (editState.frame === 'gallery-exif') {
+    ctx.save();
+    // Sehr feine Kante um das Bild
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.05)';
+    ctx.lineWidth = Math.max(1, Math.round(shortSide * 0.0015));
+    ctx.strokeRect(padLeft + 0.5, padTop + 0.5, imgW - 1, imgH - 1);
+
+    // Zwei dezente, saubere Textzeilen unten mittig im weißen Rand (Inter)
+    const centerX = totalW / 2;
+    const footerTop = padTop + imgH;
+    const line1Size = Math.max(7.5, shortSide * 0.024);
+    const line2Size = Math.max(6.2, shortSide * 0.019);
+    const line1Y = footerTop + padBottom * 0.42;
+    const line2Y = footerTop + padBottom * 0.67;
+
+    const fontFamily = '"Inter", -apple-system, BlinkMacSystemFont, sans-serif';
+    const part1 = 'Shot on ';
+    const part2 = 'iPhone Pro';
+    const part3 = '  Framed';
+
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+
+    ctx.font = `400 ${line1Size}px ${fontFamily}`;
+    const w1 = ctx.measureText(part1).width;
+    const w3 = ctx.measureText(part3).width;
+
+    ctx.font = `600 ${line1Size}px ${fontFamily}`;
+    const w2 = ctx.measureText(part2).width;
+
+    const startX = centerX - (w1 + w2 + w3) / 2;
+
+    ctx.font = `400 ${line1Size}px ${fontFamily}`;
+    ctx.fillStyle = '#9A9AA0';
+    ctx.fillText(part1, startX, line1Y);
+
+    ctx.font = `600 ${line1Size}px ${fontFamily}`;
+    ctx.fillStyle = '#2C2C2E';
+    ctx.fillText(part2, startX + w1, line1Y);
+
+    ctx.font = `400 ${line1Size}px ${fontFamily}`;
+    ctx.fillStyle = '#9A9AA0';
+    ctx.fillText(part3, startX + w1 + w2, line1Y);
+
+    // Zeile 2: Echte Kamera-Werte (z. B. "51mm   f/1.8   1/125s   ISO400")
+    const focalMm = exifInfo?.focalMm || 24;
+    const aperture = exifInfo?.aperture || 'f/1.8';
+    const rawShutter = exifInfo?.shutter || '1/125';
+    const shutterStr = String(rawShutter).endsWith('s') ? rawShutter : `${rawShutter}s`;
+    const isoVal = exifInfo?.iso || 400;
+    const line2Text = `${focalMm}mm   ${aperture}   ${shutterStr}   ISO${isoVal}`;
+
+    ctx.font = `400 ${line2Size}px ${fontFamily}`;
+    ctx.fillStyle = '#AEAEB2';
+    ctx.textAlign = 'center';
+    ctx.fillText(line2Text, centerX, line2Y);
+    ctx.restore();
+  } else if (editState.frame === 'polaroid') {
     ctx.save();
     ctx.strokeStyle = 'rgba(0, 0, 0, 0.09)';
     ctx.lineWidth = Math.max(1, Math.round(shortSide * 0.002));
@@ -1970,6 +2065,12 @@ function AnalogFilmEditor({ photo, onClose, onSave }) {
   const toastTimerRef = useRef(null);
 
   const dateStampStr = photo.dateStampStr || formatAnalogDate(new Date());
+  const photoExifInfo = photo.exifInfo || {
+    focalMm: 24,
+    aperture: 'f/1.8',
+    shutter: '1/125',
+    iso: 400,
+  };
 
   // Prozedurales Film-Grain-Canvas einmalig erzeugen
   useEffect(() => {
@@ -2047,9 +2148,10 @@ function AnalogFilmEditor({ photo, onClose, onSave }) {
       stateToRender,
       dateStampStr,
       grainCanvasRef.current,
-      720
+      720,
+      photoExifInfo
     );
-  }, [loadedImg, editState, comparingOriginal, dateStampStr]);
+  }, [loadedImg, editState, comparingOriginal, dateStampStr, photoExifInfo]);
 
   // Hochauflösenden Export auf einem Offscreen-Canvas rendern
   const renderHighResExport = useCallback(() => {
@@ -2065,10 +2167,11 @@ function AnalogFilmEditor({ photo, onClose, onSave }) {
       editState,
       dateStampStr,
       grainCanvasRef.current,
-      maxRes
+      maxRes,
+      photoExifInfo
     );
     return exportCanvas;
-  }, [loadedImg, editState, dateStampStr, photo.isRaw]);
+  }, [loadedImg, editState, dateStampStr, photo.isRaw, photoExifInfo]);
 
   // Tab-Dirty-Indikatoren (winziger gelber Punkt über dem Tab)
   const tabChanged = {
@@ -2450,7 +2553,7 @@ function AnalogFilmEditor({ photo, onClose, onSave }) {
 
         {/* TAB: FRAMES */}
         {activeTab === 'frames' && (
-          <div className="grid grid-cols-4 gap-2.5 w-full">
+          <div className="flex items-stretch gap-2 overflow-x-auto no-scrollbar touch-pan-x py-1 w-full">
             {FRAME_OPTIONS.map((opt) => {
               const isSelected = editState.frame === opt.id;
               return (
@@ -2458,7 +2561,7 @@ function AnalogFilmEditor({ photo, onClose, onSave }) {
                   key={opt.id}
                   type="button"
                   onClick={() => setEditState((prev) => ({ ...prev, frame: opt.id }))}
-                  className={`flex flex-col items-center gap-2 py-2.5 px-1.5 rounded-2xl border transition-all active:scale-95 ${
+                  className={`flex flex-col items-center justify-center gap-1.5 py-2 px-2.5 min-w-[74px] flex-1 rounded-2xl border transition-all active:scale-95 shrink-0 ${
                     isSelected
                       ? 'bg-[#1C1C1E] border-[#E8C547] text-[#E8C547]'
                       : 'bg-[#1C1C1E]/55 border-white/10 text-[#8E8E93] hover:text-white'
@@ -2468,6 +2571,13 @@ function AnalogFilmEditor({ photo, onClose, onSave }) {
                   <div className="w-10 h-12 flex items-center justify-center">
                     {opt.id === 'none' && (
                       <div className="w-8 h-10 rounded-[3px] bg-white/15 border border-dashed border-white/30" />
+                    )}
+                    {opt.id === 'gallery-exif' && (
+                      <div className="w-9 h-11 bg-white pt-[4px] px-[4px] pb-[9px] rounded-[2px] flex flex-col items-center justify-between">
+                        <div className="w-full flex-1 bg-[#2C2C2E]" />
+                        <div className="w-5 h-[1.5px] bg-black/35 rounded-full mt-1" />
+                        <div className="w-6 h-[1px] bg-black/20 rounded-full mt-[1.5px]" />
+                      </div>
                     )}
                     {opt.id === 'thin-white' && (
                       <div className="w-8 h-10 bg-white p-[2.5px] rounded-[2px] flex">
@@ -3377,10 +3487,11 @@ export default function App() {
   const [aspectIndex, setAspectIndex] = useState(0); // Standard: 3:4
   const [isRaw, setIsRaw] = useState(true);
   const [flashMode, setFlashMode] = useState('off'); // 'off' | 'on' | 'auto'
-  const [zoomIndex, setZoomIndex] = useState(1); // Standard: 1x
+  const [zoomValue, setZoomValue] = useState(1); // Standard: 1x (unterstützt .5x, 1x, 2x, 5x & dynamische Werte wie 2.2x)
   const [hwZoomCaps, setHwZoomCaps] = useState(null); // { min, max, step } aus track.getCapabilities()
   const [hwZoomFailed, setHwZoomFailed] = useState(false);
   const [showGrid, setShowGrid] = useState(true);
+  const [showHorizonLevel, setShowHorizonLevel] = useState(false);
   const [timerSeconds, setTimerSeconds] = useState(0); // 0 | 3 | 10
   const [poseIndex, setPoseIndex] = useState(0); // 0 = off
 
@@ -3404,6 +3515,7 @@ export default function App() {
   const [sparkleAutoCrop, setSparkleAutoCrop] = useState(true);
   const [sparkleLocked, setSparkleLocked] = useState(false);
   const [recommendedZoom, setRecommendedZoom] = useState(1);
+  const [subjectLabel, setSubjectLabel] = useState('focal subject');
   const [exifMeta, setExifMeta] = useState({ shutter: '1/125', iso: 400 });
 
   // UI-Popovers & Modals
@@ -3460,13 +3572,15 @@ export default function App() {
   const frameRef = useRef(null);
   const guideLineRef = useRef(null);
   const frameDotRef = useRef(null);
+  const lockedLabelRef = useRef(null);
   const templateRef = useRef(null);
   const lostFramesRef = useRef(0);
   const scanTimeoutRef = useRef(null);
   const scanAbortRef = useRef(null);
   const scanRequestIdRef = useRef(0);
   const aiTipHoldUntilRef = useRef(0);
-  const prevZoomScaleRef = useRef(ZOOM_LEVELS[1].scale);
+  const autoZoomAppliedRef = useRef(false);
+  const prevZoomScaleRef = useRef(1.15);
   const lastRenderedSizeRef = useRef({ w: 0, h: 0 });
   const sparkleLockedRef = useRef(false);
   const frameInteractionRef = useRef({
@@ -3498,23 +3612,26 @@ export default function App() {
   const poseFileInputRef = useRef(null);
 
   const currentAspect = ASPECT_RATIOS[aspectIndex];
-  const currentZoom = ZOOM_LEVELS[zoomIndex];
+  const activeZoomPresetIndex = getClosestZoomPresetIndex(zoomValue);
+  const currentZoomLabel = formatZoomLabel(zoomValue);
   const currentPose = POSE_MODES[poseIndex];
   const currentShutter = SHUTTER_STEPS[shutterIndex];
   const currentIso = ISO_STEPS[isoIndex].value;
   const currentEv = EV_STEPS[evIndex].value;
 
-  // Hybrid-Zoom-Berechnung: Hardware-Zoom bis zum Geräte-Maximum, darüber sauberer Digital-Zoom bis 8x
+  // Hybrid-Zoom-Berechnung: Hardware-Zoom bis zum Geräte-Maximum, darüber sauberer Digital-Zoom bis 5x+
   const hasHardwareZoom = !isDemoMode && !hwZoomFailed && hwZoomCaps !== null;
   const targetHwZoom = hasHardwareZoom
-    ? Math.min(hwZoomCaps.max, Math.max(hwZoomCaps.min, currentZoom.value))
+    ? Math.min(hwZoomCaps.max, Math.max(hwZoomCaps.min, zoomValue))
     : 1;
   const activeDigitalZoom = isDemoMode
-    ? currentZoom.scale
+    ? zoomValue <= 0.5
+      ? 1.0
+      : Math.min(4.2, 1.0 + (zoomValue - 0.5) * 0.38)
     : hasHardwareZoom
-      ? Math.max(1, currentZoom.value / targetHwZoom)
-      : Math.max(1, currentZoom.value);
-  const effectiveZoomScale = isDemoMode ? currentZoom.scale : targetHwZoom * activeDigitalZoom;
+      ? Math.max(1, zoomValue / targetHwZoom)
+      : Math.max(1, zoomValue);
+  const effectiveZoomScale = isDemoMode ? activeDigitalZoom : targetHwZoom * activeDigitalZoom;
 
   // Sensor-Rausch-Textur einmalig für ISO 1600/3200 erzeugen
   useEffect(() => {
@@ -3686,7 +3803,7 @@ export default function App() {
     const track = stream?.getVideoTracks()?.[0];
     if (!track || typeof track.applyConstraints !== 'function') return;
 
-    const clampedZoom = Math.min(hwZoomCaps.max, Math.max(hwZoomCaps.min, currentZoom.value));
+    const clampedZoom = Math.min(hwZoomCaps.max, Math.max(hwZoomCaps.min, zoomValue));
     let cancelled = false;
 
     track
@@ -3700,7 +3817,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [currentZoom.value, hwZoomCaps, hwZoomFailed, isDemoMode]);
+  }, [zoomValue, hwZoomCaps, hwZoomFailed, isDemoMode]);
 
   // iOS Safari playsinline-Attribute nach Mount sicherstellen
   useEffect(() => {
@@ -3718,12 +3835,12 @@ export default function App() {
     drawDemoScene(ctx, canvas.width, canvas.height, demoScene, facingMode, demoPan.x, demoPan.y);
   }, [isDemoMode, demoScene, facingMode, demoPan]);
 
-  // Geräte-Neigung (DeviceOrientationEvent) für die Pro-Controls Horizont-Wasserwaage
+  // Geräte-Neigung (DeviceOrientationEvent) für Horizont-Wasserwaage & Sparkle-Level
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const handleOrientation = (event) => {
       deviceTiltRef.current = { beta: event.beta, gamma: event.gamma };
-      if (!proControlsOpen) return;
+      if (!proControlsOpen && !showHorizonLevel && !sparkleMode) return;
       if (typeof event.gamma === 'number' && !Number.isNaN(event.gamma)) {
         const nextAngle = Math.max(-45, Math.min(45, event.gamma));
         setHorizonAngle((prev) => (Math.abs(prev - nextAngle) >= 0.4 ? nextAngle : prev));
@@ -3732,7 +3849,7 @@ export default function App() {
 
     window.addEventListener('deviceorientation', handleOrientation);
     return () => window.removeEventListener('deviceorientation', handleOrientation);
-  }, [proControlsOpen]);
+  }, [proControlsOpen, showHorizonLevel, sparkleMode]);
 
   // Offscreen-Analyse-Canvas (64×85px) lazily anlegen
   const getAnalysisContext = useCallback(() => {
@@ -3803,6 +3920,7 @@ export default function App() {
     templateRef.current = null;
     lostFramesRef.current = 0;
     aiTipHoldUntilRef.current = 0;
+    autoZoomAppliedRef.current = false;
     sparkleLockedRef.current = false;
     setSparkleLocked(false);
     setSparkleMode(true);
@@ -3877,7 +3995,7 @@ export default function App() {
             facingMode === 'user'
           )
         ) {
-          const result = analyzeSingleFrameComposition(ctx, ANALYSIS_W, ANALYSIS_H, currentZoom.value);
+          const result = analyzeSingleFrameComposition(ctx, ANALYSIS_W, ANALYSIS_H, zoomValue);
           targetBoxRef.current = { ...result.box };
           const pad = 0.04;
           currentBoxRef.current = {
@@ -3887,7 +4005,19 @@ export default function App() {
             height: Math.min(0.96, result.box.height + pad * 2),
           };
           templateRef.current = result.template;
-          setRecommendedZoom(result.recommendedZoom);
+          const fallbackRecZoom = Number(
+            Math.min(5.0, Math.max(0.5, result.box.width < 0.56 ? 0.88 / result.box.width : zoomValue)).toFixed(1)
+          );
+          setRecommendedZoom(fallbackRecZoom);
+          setSubjectLabel(
+            isDemoMode
+              ? facingMode === 'user'
+                ? 'portrait silhouette'
+                : demoScene === 'modernist'
+                  ? 'architectural facade'
+                  : 'coastal stone arch'
+              : 'main focal subject'
+          );
 
           if (isAutoPro) {
             const avgLum = result.avgLum;
@@ -3903,7 +4033,8 @@ export default function App() {
           const fallbackBox = { x: 0.18, y: 0.18, width: 0.64, height: 0.64 };
           targetBoxRef.current = { ...fallbackBox };
           currentBoxRef.current = { ...fallbackBox };
-          setRecommendedZoom(currentZoom.value >= 1 ? currentZoom.value : 1);
+          setRecommendedZoom(zoomValue >= 1 ? zoomValue : 1);
+          setSubjectLabel('main focal subject');
           setSparklePhase('tracking');
         }
       };
@@ -3958,13 +4089,19 @@ export default function App() {
           return;
         }
 
-        const aiZoom = parseRecommendedZoom(payload.recommendedZoom, aiBox.width, currentZoom.value);
+        const aiZoom = Number(
+          Math.min(5.0, Math.max(0.5, parseRecommendedZoom(payload.recommendedZoom, aiBox.width, zoomValue))).toFixed(1)
+        );
+        const aiLabel =
+          typeof payload.subjectLabel === 'string' && payload.subjectLabel.trim().length > 0
+            ? payload.subjectLabel.trim().toLowerCase()
+            : 'focal subject';
         const aiTip =
           typeof payload.tip === 'string' && payload.tip.trim().length > 0
             ? payload.tip.trim()
             : null;
 
-        // Exakte Vision-Box direkt an das bestehende Template-Matching-Live-Tracking übergeben
+        // Exakte Vision-Box & subjectLabel direkt an das Live-Tracking übergeben
         targetBoxRef.current = { ...aiBox };
         const pad = 0.04;
         currentBoxRef.current = {
@@ -3974,6 +4111,7 @@ export default function App() {
           height: Math.min(0.96, aiBox.height + pad * 2),
         };
         setRecommendedZoom(aiZoom);
+        setSubjectLabel(aiLabel);
         anchorTemplateFromBox(aiBox);
         updateAutoExifFromCurrentFrame();
 
@@ -3985,8 +4123,8 @@ export default function App() {
             since: performance.now(),
             committedText: aiTip,
           };
-          // Kurzen KI-Tipp 2.8s in der Statuszeile anzeigen, bevor Live-Richtungsanweisungen übernehmen
-          aiTipHoldUntilRef.current = performance.now() + 2800;
+          // Kurzen KI-Tipp kurz anzeigen, bevor kombinierte Richtungsanweisungen übernehmen
+          aiTipHoldUntilRef.current = performance.now() + 1800;
         }
 
         triggerHaptic(10);
@@ -4004,14 +4142,15 @@ export default function App() {
     anchorTemplateFromBox,
     currentAspect.label,
     currentAspect.ratio,
-    currentZoom.value,
+    demoScene,
     facingMode,
     getAnalysisContext,
     isAutoPro,
     isDemoMode,
+    zoomValue,
   ]);
 
-  // 2. ECHTES LIVE-TRACKING (60ms SAD-Template-Matching) & 3. EXAKTE GUIDANCE AUS VEKTOR (Suchermitte → Rahmenmitte)
+  // 2. ECHTES LIVE-TRACKING (60ms SAD-Template-Matching) & 3. KOMBINIERTE RICHTUNGEN + GRÜNER LOCK-IN (< 12%)
   useEffect(() => {
     if (!sparkleMode || sparklePhase !== 'tracking') {
       if (sparklePhase !== 'tracking') {
@@ -4021,7 +4160,7 @@ export default function App() {
       return;
     }
 
-    const STATUS_DEBOUNCE_MS = 240;
+    const STATUS_DEBOUNCE_MS = 220;
 
     const trackStep = () => {
       // Während der Nutzer den Rahmen manuell zieht/verschiebt/skaliert, Tracking pausieren
@@ -4100,7 +4239,7 @@ export default function App() {
           }
         }
 
-        // Exakte Guidance aus dem Vektor (Suchermitte 0.5/0.5 → Rahmenmitte) & Zoom-Faktor
+        // Vektor zwischen Suchermitte (0.5, 0.5) und getrackter Rahmenmitte
         const box = targetBoxRef.current;
         const frameCx = box.x + box.width / 2;
         const frameCy = box.y + box.height / 2;
@@ -4108,31 +4247,34 @@ export default function App() {
         const dy = frameCy - 0.5;
         const dist = Math.hypot(dx, dy);
 
-        const needsZoomIn =
-          recommendedZoom > currentZoom.value + 0.05 ||
-          (box.width < 0.42 && currentZoom.value < 2);
-        const tooSmallEvenZoomed = box.width < 0.34 && currentZoom.value >= 2;
-
-        let instruction = "That's the shot. Shoot.";
+        let instruction = 'Framing your shot...';
         let isLocked = false;
 
-        if (needsZoomIn) {
-          const targetZ = recommendedZoom >= 2 ? '2x' : `${recommendedZoom}x`;
-          instruction = `Zoom in to ${targetZ}`;
-        } else if (tooSmallEvenZoomed) {
-          instruction = 'Step closer';
-        } else if (dist >= 0.08) {
-          if (Math.abs(dy) >= Math.abs(dx)) {
-            instruction = dy < 0 ? 'Move your phone up' : 'Move your phone down';
-          } else {
-            instruction = dx < 0 ? 'Pan slightly left' : 'Pan slightly right';
-          }
-        } else {
-          instruction = "That's the shot. Shoot.";
+        // Sobald der getrackte Rahmen nah genug an der Suchermitte liegt (Toleranz < 12%) → Grüner Lock-In
+        if (dist < 0.12) {
+          instruction = 'Framing your shot...';
           isLocked = true;
+        } else {
+          // Präzise kombinierte Richtungen (z. B. "Move your phone right & down", "Move your phone left & up")
+          const axisThreshold = 0.055;
+          const dirs = [];
+          if (Math.abs(dx) >= axisThreshold) {
+            dirs.push(dx > 0 ? 'right' : 'left');
+          }
+          if (Math.abs(dy) >= axisThreshold) {
+            dirs.push(dy < 0 ? 'up' : 'down');
+          }
+          if (dirs.length === 0) {
+            if (Math.abs(dx) >= Math.abs(dy)) {
+              dirs.push(dx > 0 ? 'right' : 'left');
+            } else {
+              dirs.push(dy < 0 ? 'up' : 'down');
+            }
+          }
+          instruction = `Move your phone ${dirs.join(' & ')}`;
         }
 
-        // Entprelltes Status- & Lock-Update (kein Flackern; Vision-KI-Tipp kurz stehen lassen)
+        // Entprelltes Status- & Lock-Update (kein Flackern)
         const now = performance.now();
         const db = sparkleStatusDebounceRef.current;
         if (instruction !== db.pendingText || isLocked !== db.pendingLocked) {
@@ -4151,6 +4293,11 @@ export default function App() {
             if (isLocked) {
               aiTipHoldUntilRef.current = 0;
               triggerHaptic(10);
+              // Automatischer dynamischer Zoom auf recommendedZoom (z. B. 2.2x) beim Einrasten
+              if (!autoZoomAppliedRef.current && Math.abs(recommendedZoom - zoomValue) >= 0.1) {
+                autoZoomAppliedRef.current = true;
+                setZoomValue(Number(Math.min(5.0, Math.max(0.5, recommendedZoom)).toFixed(1)));
+              }
             }
           }
         }
@@ -4168,28 +4315,28 @@ export default function App() {
     isDemoMode,
     currentAspect.ratio,
     activeDigitalZoom,
-    currentZoom.value,
+    zoomValue,
     facingMode,
     recommendedZoom,
     getAnalysisContext,
   ]);
 
-  // Wenn der Nutzer während des Trackings den Zoom ändert (z. B. 1x → 2x), skaliert der Rahmen proportional mit und aktualisiert den Tracking-Anker
+  // Wenn der Nutzer oder der Auto-Zoom während des Trackings zoomt, Rahmen proportional mitführen & Template neu verankern
   useEffect(() => {
-    const prevScale = prevZoomScaleRef.current;
-    const nextScale = effectiveZoomScale;
-    prevZoomScaleRef.current = nextScale;
+    const prevZoom = prevZoomScaleRef.current;
+    prevZoomScaleRef.current = effectiveZoomScale;
+    if (!sparkleMode || sparklePhase !== 'tracking' || prevZoom <= 0) return;
 
-    if (!sparkleMode || sparklePhase !== 'tracking' || prevScale === nextScale) return;
+    const ratio = effectiveZoomScale / prevZoom;
+    if (Math.abs(ratio - 1) < 0.02) return;
 
-    const ratio = nextScale / prevScale;
-    const prev = targetBoxRef.current;
-    const oldCx = prev.x + prev.width / 2;
-    const oldCy = prev.y + prev.height / 2;
-    const newW = Math.min(0.9, Math.max(0.22, prev.width * ratio));
-    const newH = Math.min(0.9, Math.max(0.22, prev.height * ratio));
-    const newCx = Math.min(1 - newW / 2 - 0.02, Math.max(newW / 2 + 0.02, 0.5 + (oldCx - 0.5) * ratio));
-    const newCy = Math.min(1 - newH / 2 - 0.02, Math.max(newH / 2 + 0.02, 0.5 + (oldCy - 0.5) * ratio));
+    const b = targetBoxRef.current;
+    const cx = b.x + b.width / 2;
+    const cy = b.y + b.height / 2;
+    const newW = Math.min(0.94, Math.max(0.18, b.width * ratio));
+    const newH = Math.min(0.94, Math.max(0.18, b.height * ratio));
+    const newCx = Math.min(0.98 - newW / 2, Math.max(0.02 + newW / 2, 0.5 + (cx - 0.5) * ratio));
+    const newCy = Math.min(0.98 - newH / 2, Math.max(0.02 + newH / 2, 0.5 + (cy - 0.5) * ratio));
 
     const updatedBox = {
       x: newCx - newW / 2,
@@ -4250,6 +4397,12 @@ export default function App() {
       if (frameDotRef.current) {
         frameDotRef.current.setAttribute('cx', `${fcx.toFixed(2)}%`);
         frameDotRef.current.setAttribute('cy', `${fcy.toFixed(2)}%`);
+      }
+
+      if (lockedLabelRef.current) {
+        const lx = (current.x + current.width / 2) * cw;
+        const ly = (current.y + current.height / 2) * ch;
+        lockedLabelRef.current.style.transform = `translate3d(${lx.toFixed(2)}px, ${ly.toFixed(2)}px, 0) translate(-50%, -50%)`;
       }
     };
 
@@ -4576,18 +4729,25 @@ export default function App() {
     const dataUrl = isRaw ? canvas.toDataURL('image/png') : canvas.toDataURL('image/jpeg', 0.96);
     const activeShutterLabel = isAutoPro ? exifMeta.shutter : currentShutter.label;
     const evTag = !isAutoPro && currentEv !== 0 ? ` · EV ${EV_STEPS[evIndex].label}` : '';
+    const focalMm = computeFocalLengthMm(zoomValue);
     const newPhoto = {
       id: Date.now(),
       url: dataUrl,
       originalUrl: dataUrl,
-      editState: { ...DEFAULT_EDITOR_STATE },
+      editState: { ...DEFAULT_EDITOR_STATE, frame: 'gallery-exif' },
       dateStampStr: formatAnalogDate(new Date()),
       aspect: currentAspect.label,
-      zoom: currentZoom.label,
+      zoom: currentZoomLabel,
       isRaw,
       resolution: `${targetWidth}×${targetHeight}`,
       isAiCropped: useAiCrop,
       exif: `${activeShutterLabel} · ISO ${effectiveIso}${evTag}`,
+      exifInfo: {
+        focalMm,
+        aperture: 'f/1.8',
+        shutter: activeShutterLabel,
+        iso: effectiveIso,
+      },
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     };
 
@@ -4612,7 +4772,7 @@ export default function App() {
     currentEv,
     currentIso,
     currentShutter,
-    currentZoom,
+    currentZoomLabel,
     evIndex,
     exifMeta,
     facingMode,
@@ -4623,6 +4783,7 @@ export default function App() {
     persistPhotosToStorage,
     sparkleAutoCrop,
     sparkleMode,
+    zoomValue,
   ]);
 
   // Bearbeitetes Foto aus dem Analog-Film-Editor in der Galerie & im localStorage sichern
@@ -4906,13 +5067,15 @@ export default function App() {
       frameInteractionRef.current.mode = 'none';
 
       // Empfohlenen Zoom anhand der neuen Rahmengröße aktualisieren
-      const nextRecZoom =
-        finalBox.width < 0.44 && currentZoom.value < 2
-          ? 2
-          : currentZoom.value >= 1
-            ? currentZoom.value
-            : 1;
+      const nextRecZoom = Number(
+        Math.min(
+          5.0,
+          Math.max(0.5, finalBox.width < 0.52 ? 0.88 / finalBox.width : zoomValue)
+        ).toFixed(1)
+      );
       setRecommendedZoom(nextRecZoom);
+      setSubjectLabel('custom frame');
+      autoZoomAppliedRef.current = false;
 
       anchorTemplateFromBox(finalBox);
       sparkleStatusDebounceRef.current = {
@@ -5058,34 +5221,75 @@ export default function App() {
       <div className="relative w-full max-w-[430px] h-[100dvh] mx-auto bg-black flex flex-col font-sans-ui sm:border-x sm:border-white/10 overflow-hidden">
         {/* ================= TOP BAR (48px + Safe-Area) ================= */}
         <header className="relative z-30 pt-safe min-h-12 shrink-0 px-4 flex items-center justify-between bg-black transition-all duration-200">
-          {/* Links: Aspect Ratio + RAW Badge */}
-          <div className="flex flex-col items-start justify-center">
+          {/* Links: Gelbes 2x2-Grid-Icon, horizontaler Wasserwaagen-Strich + kompakter Aspect/RAW-Button */}
+          <div className="flex items-center gap-2">
+            {/* Gelbes 2x2-Grid-Icon (toggelt das 3x3-Raster) */}
             <button
               type="button"
-              onClick={() => setOpenMenu(openMenu === 'aspect' ? null : 'aspect')}
-              className="flex items-center gap-1.5 text-xs font-medium text-white/95 hover:text-[#E8C547] transition-colors py-0.5"
-              aria-label="Aspect Ratio"
+              onClick={() => {
+                triggerHaptic(10);
+                setShowGrid((prev) => !prev);
+              }}
+              className={`p-1 rounded-md transition-colors ${
+                showGrid ? 'text-[#E8C547]' : 'text-white/45 hover:text-white/80'
+              }`}
+              aria-label="Toggle 3x3 Grid"
+              title="Toggle 3×3 Grid"
             >
-              <span className="inline-block w-3 h-3.5 rounded-[2px] border border-current opacity-85" />
-              <span>{currentAspect.label}</span>
-              <ChevronDown
-                className={`w-3 h-3 text-[#8E8E93] transition-transform duration-200 ${
-                  openMenu === 'aspect' ? 'rotate-180' : ''
-                }`}
-              />
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
+                <rect x="2" y="2" width="4.5" height="4.5" rx="1" />
+                <rect x="9.5" y="2" width="4.5" height="4.5" rx="1" />
+                <rect x="2" y="9.5" width="4.5" height="4.5" rx="1" />
+                <rect x="9.5" y="9.5" width="4.5" height="4.5" rx="1" />
+              </svg>
             </button>
-            {isRaw && (
+
+            {/* Kleiner horizontaler Strich (toggelt die Wasserwaage) */}
+            <button
+              type="button"
+              onClick={() => {
+                triggerHaptic(10);
+                setShowHorizonLevel((prev) => !prev);
+              }}
+              className={`h-7 px-1.5 flex items-center justify-center rounded-md transition-colors ${
+                showHorizonLevel || proControlsOpen
+                  ? 'text-[#E8C547]'
+                  : 'text-white/45 hover:text-white/80'
+              }`}
+              aria-label="Toggle Horizon Level"
+              title="Toggle Level"
+            >
+              <span className="block w-4 h-[2px] rounded-full bg-current" />
+            </button>
+
+            {/* Seitenverhältnis + optionales RAW-Badge */}
+            <div className="flex flex-col items-start justify-center ml-0.5">
               <button
                 type="button"
-                onClick={() => {
-                  setIsRaw(false);
-                  setStatusMessage('RAW PNG disabled');
-                }}
-                className="text-[9px] font-semibold tracking-widest uppercase leading-none mt-0.5 text-[#E8C547] transition-colors"
+                onClick={() => setOpenMenu(openMenu === 'aspect' ? null : 'aspect')}
+                className="flex items-center gap-1 text-[11px] font-medium text-white/90 hover:text-[#E8C547] transition-colors py-0.5"
+                aria-label="Aspect Ratio"
               >
-                RAW
+                <span>{currentAspect.label}</span>
+                <ChevronDown
+                  className={`w-3 h-3 text-[#8E8E93] transition-transform duration-200 ${
+                    openMenu === 'aspect' ? 'rotate-180' : ''
+                  }`}
+                />
               </button>
-            )}
+              {isRaw && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsRaw(false);
+                    setStatusMessage('RAW PNG disabled');
+                  }}
+                  className="text-[8.5px] font-semibold tracking-widest uppercase leading-none text-[#E8C547] transition-colors"
+                >
+                  RAW
+                </button>
+              )}
+            </div>
           </div>
 
           {/* Mitte: Framed Logo */}
@@ -5587,8 +5791,10 @@ export default function App() {
               </>
             )}
 
-            {/* Horizont-Wasserwaage (nur aktiv bei geöffneten Pro Controls) */}
-            {proControlsOpen && <HorizonLevel angle={horizonAngle} />}
+            {/* Horizont-Wasserwaage (aktiv bei Pro Controls oder über den Top-Bar-Strich, solange Sparkle nicht seine eigene Level-Linie zeigt) */}
+            {(proControlsOpen || showHorizonLevel) && !(sparkleMode && sparklePhase === 'tracking') && (
+              <HorizonLevel angle={horizonAngle} />
+            )}
 
             {/* Sparkle-Modus: Top HUD (EXIF Metadaten, Rescan & Crop Toggle) */}
             {sparkleMode && (
@@ -5651,44 +5857,37 @@ export default function App() {
               </div>
             )}
 
-            {/* 1. SCAN-PHASE: 500ms goldene Scan-Linien-Animation über den Sucher */}
+            {/* 1. SCANNING-ZUSTAND: 500ms goldene Scan-Linien-Animation über den Sucher */}
             {sparkleMode && sparklePhase === 'scanning' && (
               <div className="absolute inset-0 z-20 pointer-events-none overflow-hidden">
-                <div className="w-full h-full animate-scan-sweep">
+                <div className="animate-scan-sweep absolute inset-x-0 top-0 h-full">
                   <div className="w-full h-[2px] bg-[#E8C547] shadow-[0_0_16px_rgba(232,197,71,0.95)]" />
-                  <div className="w-full h-20 bg-gradient-to-b from-[#E8C547]/25 to-transparent" />
+                  <div className="w-full h-16 bg-gradient-to-b from-[#E8C547]/20 to-transparent" />
                 </div>
               </div>
             )}
 
-            {/* MOTIV VERLOREN: Tappbare Rescan-Meldung */}
+            {/* LOST-ZUSTAND: Motiv verloren → Rescan-Hinweis */}
             {sparkleMode && sparklePhase === 'lost' && (
               <div
-                onClick={(e) => {
-                  e.stopPropagation();
-                  runSparkleScan();
-                }}
                 onPointerDown={(e) => e.stopPropagation()}
-                className="absolute inset-0 z-20 flex items-center justify-center pointer-events-auto"
+                className="absolute inset-0 z-20 flex items-center justify-center pointer-events-none"
               >
                 <button
                   type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    runSparkleScan();
-                  }}
-                  className="flex items-center gap-2 px-4 py-2 rounded-full bg-[#1C1C1E]/92 border border-[#E8C547]/60 text-xs font-medium text-[#E8C547] shadow-xl active:scale-95 transition-transform"
+                  onClick={runSparkleScan}
+                  className="pointer-events-auto flex items-center gap-1.5 px-4 py-2 rounded-full bg-black/75 border border-[#E8C547]/50 text-[#E8C547] text-xs font-medium active:scale-95 transition-transform"
                 >
-                  <Sparkles className="w-3.5 h-3.5" strokeWidth={2} />
-                  <span>Subject lost – tap ✨ to rescan</span>
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Tap to rescan</span>
                 </button>
               </div>
             )}
 
-            {/* 2. & 3. TRACKING & GUIDANCE: Fadenkreuz exakt in Suchermitte, gestrichelte Linie & interaktiver Rahmen */}
+            {/* 2. & 3. TRACKING & GRÜNER LOCK-IN: Horizontale Wasserwaagen-Linie + Fadenkreuz (+), gestrichelte Linie (5 5), subjectLabel & grüner Lock-In */}
             {sparkleMode && sparklePhase === 'tracking' && (
               <div className="absolute inset-0 z-20 pointer-events-none">
-                {/* Gestrichelte gelbe Führungslinie von Suchermitte (50%,50%) zum Mittelpunkt des getrackten Rahmens */}
+                {/* Gestrichelte gelbe Linie (strokeDasharray="5 5") vom zentralen Fadenkreuz (+) zur Mitte des getrackten Rahmens */}
                 <svg className="w-full h-full">
                   <line
                     ref={guideLineRef}
@@ -5696,10 +5895,11 @@ export default function App() {
                     y1="50%"
                     x2="50%"
                     y2="50%"
-                    stroke="#E8C547"
+                    stroke={sparkleLocked ? '#34C759' : '#E8C547'}
                     strokeWidth="1.25"
-                    strokeDasharray="4 4"
-                    strokeOpacity={sparkleLocked ? '0.45' : '0.9'}
+                    strokeDasharray="5 5"
+                    className="transition-opacity duration-300"
+                    strokeOpacity={sparkleLocked ? '0' : '0.92'}
                   />
                   {/* Mittelpunkt-Anker des getrackten Rahmens */}
                   <circle
@@ -5707,42 +5907,84 @@ export default function App() {
                     cx="50%"
                     cy="50%"
                     r="3"
-                    fill="#E8C547"
+                    fill={sparkleLocked ? '#34C759' : '#E8C547'}
+                    className="transition-opacity duration-300"
+                    opacity={sparkleLocked ? '0' : '1'}
                   />
                 </svg>
 
-                {/* Festes Fadenkreuz (+) exakt in der Mitte des Suchers */}
-                <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none">
-                  <svg width="18" height="18" viewBox="0 0 18 18">
-                    <line
-                      x1="2"
-                      y1="9"
-                      x2="16"
-                      y2="9"
-                      stroke={sparkleLocked ? '#FFF0A6' : '#E8C547'}
-                      strokeWidth="1.6"
-                      strokeLinecap="round"
+                {/* Feine horizontale Wasserwaagen-Linie + zentrales Fadenkreuz (+) exakt in der Mitte des Suchers */}
+                <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                  <div
+                    style={{
+                      transform: `translate3d(0, 0, 0) rotate(${-Math.max(-45, Math.min(45, horizonAngle))}deg)`,
+                    }}
+                    className="relative w-[62%] h-6 flex items-center justify-center will-change-transform transition-transform duration-75 ease-out"
+                  >
+                    {/* Linke & rechte feine horizontale Wasserwaagen-Linie */}
+                    <span
+                      className={`flex-1 h-[1px] transition-colors duration-300 ${
+                        sparkleLocked ? 'bg-[#34C759]/80' : 'bg-[#E8C547]/70'
+                      }`}
                     />
-                    <line
-                      x1="9"
-                      y1="2"
-                      x2="9"
-                      y2="16"
-                      stroke={sparkleLocked ? '#FFF0A6' : '#E8C547'}
-                      strokeWidth="1.6"
-                      strokeLinecap="round"
+                    <span className="w-7 shrink-0" />
+                    <span
+                      className={`flex-1 h-[1px] transition-colors duration-300 ${
+                        sparkleLocked ? 'bg-[#34C759]/80' : 'bg-[#E8C547]/70'
+                      }`}
                     />
-                  </svg>
+                  </div>
+
+                  {/* Kleines Fadenkreuz (+) exakt in der Mitte — gelb im Scan-Zustand, sattes Grün (#34C759) im Lock-In */}
+                  <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2">
+                    <svg width="20" height="20" viewBox="0 0 20 20">
+                      <line
+                        x1="3"
+                        y1="10"
+                        x2="17"
+                        y2="10"
+                        stroke={sparkleLocked ? '#34C759' : '#E8C547'}
+                        strokeWidth="1.65"
+                        strokeLinecap="round"
+                      />
+                      <line
+                        x1="10"
+                        y1="3"
+                        x2="10"
+                        y2="17"
+                        stroke={sparkleLocked ? '#34C759' : '#E8C547'}
+                        strokeWidth="1.65"
+                        strokeLinecap="round"
+                      />
+                    </svg>
+                  </div>
                 </div>
 
-                {/* Gelber getrackter & manuell anpassbarer Rahmen — 60-FPS GPU translate3d */}
+                {/* Grüner Lock-In-Indikator direkt auf dem Motiv: grüner Punkt vor dem Objekt-Label ("• orange lifebuoy ring") */}
+                <div
+                  ref={lockedLabelRef}
+                  className={`absolute top-0 left-0 pointer-events-none will-change-transform transition-opacity duration-300 ${
+                    sparkleLocked ? 'opacity-100' : 'opacity-0'
+                  }`}
+                >
+                  <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/55 border border-[#34C759]/45 whitespace-nowrap">
+                    <span className="w-2 h-2 rounded-full bg-[#34C759] shadow-[0_0_8px_rgba(52,199,89,0.95)] shrink-0" />
+                    <span className="text-[11px] font-medium text-[#34C759] leading-none">
+                      {subjectLabel}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Gelber getrackter & manuell anpassbarer Rahmen — blendet sich im grünen Lock-In sanft aus */}
                 <div
                   ref={frameRef}
-                  onPointerDown={(e) => startFrameManipulation(e, 'move')}
-                  className={`absolute top-0 left-0 pointer-events-auto cursor-move border-2 rounded-xl will-change-transform transition-colors duration-200 ${
+                  onPointerDown={(e) => {
+                    if (!sparkleLocked) startFrameManipulation(e, 'move');
+                  }}
+                  className={`absolute top-0 left-0 border-2 border-[#E8C547] rounded-xl shadow-[0_0_16px_rgba(232,197,71,0.35)] will-change-transform transition-opacity duration-300 ${
                     sparkleLocked
-                      ? 'animate-lock-pulse border-[#E8C547]'
-                      : 'border-[#E8C547] shadow-[0_0_16px_rgba(232,197,71,0.35)]'
+                      ? 'opacity-0 pointer-events-none'
+                      : 'opacity-100 pointer-events-auto cursor-move'
                   }`}
                 >
                   {/* 4 interaktive Ecken zum Skalieren ("Dein Rahmen") */}
@@ -5779,14 +6021,12 @@ export default function App() {
                     <span className="w-3.5 h-3.5 border-b-2 border-r-2 border-white/95 rounded-br-md" />
                   </button>
 
-                  {sparkleLocked && (
-                    <div className="absolute -top-6 left-1/2 -translate-x-1/2 flex items-center gap-1 px-2 py-0.5 rounded-full bg-black/85 border border-[#E8C547]/70 pointer-events-none">
-                      <Check className="w-2.5 h-2.5 text-[#E8C547]" strokeWidth={2.5} />
-                      <span className="text-[9px] font-semibold tracking-widest uppercase text-[#E8C547]">
-                        LOCKED
-                      </span>
-                    </div>
-                  )}
+                  {/* Direkt unter dem gelben Rahmen: KI subjectLabel in 11px Gelb (#E8C547) */}
+                  <div className="absolute left-1/2 -translate-x-1/2 -bottom-5 pointer-events-none whitespace-nowrap">
+                    <span className="text-[11px] font-medium text-[#E8C547] drop-shadow-[0_1px_4px_rgba(0,0,0,0.9)]">
+                      {subjectLabel}
+                    </span>
+                  </div>
                 </div>
               </div>
             )}
@@ -5816,41 +6056,6 @@ export default function App() {
             {shutterFlash && (
               <div className="absolute inset-0 z-40 bg-white pointer-events-none transition-opacity duration-150" />
             )}
-
-            {/* Unten IM Sucher schwebend: Zoom-Pill + Kamera-Wechsel (weicht sanft nach oben aus, wenn Pro Controls offen) */}
-            <div
-              onClick={(e) => e.stopPropagation()}
-              onPointerDown={(e) => e.stopPropagation()}
-              className={`absolute left-0 right-0 z-20 px-3.5 flex items-center justify-center transition-all duration-300 ease-out ${
-                proControlsOpen ? 'bottom-[104px]' : 'bottom-3.5'
-              }`}
-            >
-              <div className="flex items-center gap-0.5 px-1.5 py-1 rounded-full bg-[#1C1C1E]/88 border border-white/10">
-                {ZOOM_LEVELS.map((z, idx) => (
-                  <button
-                    key={z.label}
-                    type="button"
-                    onClick={() => setZoomIndex(idx)}
-                    className={`min-w-[34px] h-7 px-1.5 rounded-full text-[11px] font-medium transition-colors ${
-                      zoomIndex === idx
-                        ? 'bg-white/15 text-[#E8C547] font-semibold'
-                        : 'text-white/80 hover:text-white'
-                    }`}
-                  >
-                    {z.label}
-                  </button>
-                ))}
-              </div>
-
-              <button
-                type="button"
-                onClick={toggleCamera}
-                className="absolute right-3.5 w-9 h-9 rounded-full bg-[#1C1C1E]/88 border border-white/10 flex items-center justify-center text-white/90 hover:text-[#E8C547] active:scale-95 transition-transform"
-                aria-label="Switch Camera"
-              >
-                <RefreshCw className="w-4 h-4" strokeWidth={1.8} />
-              </button>
-            </div>
 
             {/* ================= PRO CONTROLS SLIDE-IN PANEL ================= */}
             <div
@@ -5947,50 +6152,104 @@ export default function App() {
         </main>
 
         {/* ================= BOTTOM CONTROL BAR ================= */}
-        <footer className="shrink-0 px-6 pt-3 pb-safe bg-black flex flex-col items-center gap-3 transition-all duration-200">
-          {/* Status-Zeile */}
-          <p className="text-[12px] font-medium text-[#E8C547] text-center tracking-tight min-h-[18px] px-2 truncate max-w-full">
+        <footer className="shrink-0 px-5 pt-2.5 pb-safe bg-black flex flex-col items-center gap-2.5 transition-all duration-200">
+          {/* Status-Zeile (Gelb im Scan/Standard-Zustand, sattes Grün #34C759 im Lock-In "Framing your shot...") */}
+          <p
+            className={`text-[12px] font-medium text-center tracking-tight min-h-[18px] px-2 truncate max-w-full transition-colors duration-200 ${
+              sparkleMode && sparkleLocked ? 'text-[#34C759]' : 'text-[#E8C547]'
+            }`}
+          >
             {statusMessage}
           </p>
 
-          {/* Utility-Buttons (Timer & Posen-Männchen) */}
-          <div className="flex items-center justify-center gap-4">
-            <button
-              type="button"
-              onClick={cycleTimer}
-              className={`relative w-9 h-9 rounded-full bg-[#1C1C1E]/80 backdrop-blur-md border flex items-center justify-center transition-all active:scale-95 ${
-                timerSeconds > 0
-                  ? 'border-[#E8C547]/60 text-[#E8C547]'
-                  : 'border-white/10 text-white/85 hover:text-white'
-              }`}
-              aria-label="Timer"
-            >
-              <Timer className="w-4 h-4" strokeWidth={1.8} />
-              {timerSeconds > 0 && (
-                <span className="absolute -top-1 -right-1 px-1 py-0.5 rounded-full bg-[#E8C547] text-black text-[8px] font-bold leading-none">
-                  {timerSeconds}s
-                </span>
-              )}
-            </button>
+          {/* Reihe direkt unter dem Sucher: Links Timer & Posen | Mitte 4 runde Zoom-Buttons (.5x, 1x, 2x, 5x) | Rechts Kamera-Wechsel */}
+          <div className="w-full flex items-center justify-between gap-2">
+            {/* Links: Timer & Posen */}
+            <div className="w-[74px] flex items-center justify-start gap-2">
+              <button
+                type="button"
+                onClick={cycleTimer}
+                className={`relative w-8 h-8 rounded-full bg-[#1C1C1E]/85 border flex items-center justify-center transition-all active:scale-95 ${
+                  timerSeconds > 0
+                    ? 'border-[#E8C547]/60 text-[#E8C547]'
+                    : 'border-white/10 text-white/85 hover:text-white'
+                }`}
+                aria-label="Timer"
+              >
+                <Timer className="w-3.5 h-3.5" strokeWidth={1.8} />
+                {timerSeconds > 0 && (
+                  <span className="absolute -top-1 -right-1 px-1 py-0.5 rounded-full bg-[#E8C547] text-black text-[8px] font-bold leading-none">
+                    {timerSeconds}s
+                  </span>
+                )}
+              </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                setOpenMenu(null);
-                setPoseModalOpen(true);
-              }}
-              className={`relative w-9 h-9 rounded-full bg-[#1C1C1E]/80 backdrop-blur-md border flex items-center justify-center transition-all active:scale-95 ${
-                activePose || poseIndex > 0
-                  ? 'border-[#E8C547]/60 text-[#E8C547]'
-                  : 'border-white/10 text-white/85 hover:text-white'
-              }`}
-              aria-label="Framed Poses"
-            >
-              <User className="w-4 h-4" strokeWidth={1.8} />
-              {activePose && (
-                <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-[#E8C547] ring-2 ring-black" />
-              )}
-            </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setOpenMenu(null);
+                  setPoseModalOpen(true);
+                }}
+                className={`relative w-8 h-8 rounded-full bg-[#1C1C1E]/85 border flex items-center justify-center transition-all active:scale-95 ${
+                  activePose || poseIndex > 0
+                    ? 'border-[#E8C547]/60 text-[#E8C547]'
+                    : 'border-white/10 text-white/85 hover:text-white'
+                }`}
+                aria-label="Framed Poses"
+              >
+                <User className="w-3.5 h-3.5" strokeWidth={1.8} />
+                {activePose && (
+                  <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-[#E8C547] ring-2 ring-black" />
+                )}
+              </button>
+            </div>
+
+            {/* Mitte: 4 runde Zoom-Buttons (.5x, 1x, 2x, 5x — zeigt dynamische KI-Werte wie 2.2x in Gelb an) */}
+            <div className="flex items-center justify-center gap-1.5">
+              {ZOOM_PRESETS.map((presetVal, idx) => {
+                const isActive = activeZoomPresetIndex === idx;
+                const displayLabel = isActive ? currentZoomLabel : formatZoomLabel(presetVal);
+                return (
+                  <button
+                    key={presetVal}
+                    type="button"
+                    onClick={() => {
+                      triggerHaptic(10);
+                      // Kurzes Tippen auf aktiven Slot springt bei abweichendem KI-Zoom direkt auf recommendedZoom (z. B. 2.2x), sonst Preset
+                      if (
+                        isActive &&
+                        sparkleMode &&
+                        Math.abs(recommendedZoom - zoomValue) >= 0.1 &&
+                        getClosestZoomPresetIndex(recommendedZoom) === idx
+                      ) {
+                        setZoomValue(Number(recommendedZoom.toFixed(1)));
+                      } else {
+                        setZoomValue(presetVal);
+                      }
+                    }}
+                    className={`w-9 h-9 rounded-full bg-[#1C1C1E]/90 border flex items-center justify-center text-[11px] font-medium transition-all duration-200 active:scale-95 ${
+                      isActive
+                        ? 'border-[#E8C547]/55 text-[#E8C547] font-semibold bg-[#242426]'
+                        : 'border-white/10 text-white/80 hover:text-white'
+                    }`}
+                  >
+                    {displayLabel}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Rechts: Kamera-Wechsel (Selfie/Rückkamera) */}
+            <div className="w-[74px] flex items-center justify-end">
+              <button
+                type="button"
+                onClick={toggleCamera}
+                className="w-8 h-8 rounded-full bg-[#1C1C1E]/85 border border-white/10 flex items-center justify-center text-white/90 hover:text-[#E8C547] active:scale-95 transition-all"
+                aria-label="Switch Camera"
+              >
+                <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.8} />
+              </button>
+            </div>
           </div>
 
           {/* Haupt-Auslöser-Reihe (3 Spalten) */}
@@ -6027,7 +6286,7 @@ export default function App() {
               </button>
             </div>
 
-            {/* Mitte: Großer weißer runder Auslöser (68px) — erhält goldenen Leuchtring (#E8C547) bei perfektem Frame */}
+            {/* Mitte: Großer weißer runder Auslöser (68px) — leuchtet im Lock-In grün/golden */}
             <div className="flex justify-center">
               <button
                 type="button"
@@ -6035,7 +6294,7 @@ export default function App() {
                 disabled={countdown !== null}
                 className={`w-[68px] h-[68px] rounded-full border-[3px] p-[3px] flex items-center justify-center active:scale-95 transition-all duration-300 disabled:opacity-60 ${
                   sparkleMode && sparkleLocked
-                    ? 'border-[#E8C547] ring-2 ring-[#E8C547]/70 ring-offset-2 ring-offset-black animate-shutter-glow'
+                    ? 'border-[#34C759] ring-2 ring-[#34C759]/60 ring-offset-2 ring-offset-black'
                     : 'border-white'
                 }`}
                 aria-label="Take Photo"
