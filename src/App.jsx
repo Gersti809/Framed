@@ -3012,15 +3012,7 @@ export default function App() {
   // KI-Kompositions-Scanner (Sparkle-Modus)
   const [sparkleMode, setSparkleMode] = useState(false);
   const [sparkleAutoCrop, setSparkleAutoCrop] = useState(true);
-  const [sparkleFrame, setSparkleFrame] = useState({
-    x: 0.14,
-    y: 0.14,
-    w: 0.72,
-    h: 0.72,
-    targetX: 0.5,
-    targetY: 0.5,
-    locked: false,
-  });
+  const [sparkleLocked, setSparkleLocked] = useState(false);
   const [exifMeta, setExifMeta] = useState({ shutter: '1/125', iso: 400 });
 
   // UI-Popovers & Modals
@@ -3063,6 +3055,32 @@ export default function App() {
   const viewfinderCanvasRef = useRef(null);
   const demoCanvasRef = useRef(null);
   const analysisCanvasRef = useRef(null);
+  const sparkleAnalysisCanvasRef = useRef(null);
+  const targetBoxRef = useRef({
+    x: 0.14,
+    y: 0.14,
+    width: 0.72,
+    height: 0.72,
+    targetX: 0.5,
+    targetY: 0.5,
+  });
+  const currentBoxRef = useRef({
+    x: 0.14,
+    y: 0.14,
+    width: 0.72,
+    height: 0.72,
+    targetX: 0.5,
+    targetY: 0.5,
+  });
+  const frameRef = useRef(null);
+  const crosshairRef = useRef(null);
+  const guideLineRef = useRef(null);
+  const sparkleStatusDebounceRef = useRef({
+    pendingText: '',
+    pendingLocked: false,
+    since: 0,
+    committedText: '',
+  });
   const noiseCanvasRef = useRef(null);
   const viewfinderRef = useRef(null);
   const focusTimeoutRef = useRef(null);
@@ -3216,30 +3234,20 @@ export default function App() {
     };
   }, [facingMode, isDemoMode, startCamera]);
 
-  // Prozedurale Demo-Szene im Demo-Modus oder bei Pan/Tilt neu zeichnen
-  useEffect(() => {
-    if (!isDemoMode || !demoCanvasRef.current) return;
-    const canvas = demoCanvasRef.current;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    drawDemoScene(ctx, canvas.width, canvas.height, demoScene, facingMode, demoPan.x, demoPan.y);
-  }, [isDemoMode, demoScene, facingMode, demoPan]);
-
-  // requestAnimationFrame-Schleife: Zeichnet das laufende <video>-Bild flüssig auf das sichtbare Sucher-<canvas>
+  // Live-Video flüssig (object-cover + Zoom + Front-Spiegelung) auf das sichtbare Sucher-<canvas> zeichnen
   useEffect(() => {
     if (isDemoMode) return;
-    let rafId = null;
 
-    const renderLoop = () => {
+    let rafId = null;
+    const renderViewfinder = () => {
       const video = videoRef.current;
       const canvas = viewfinderCanvasRef.current;
 
       if (video && canvas && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+        const rect = canvas.getBoundingClientRect();
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        const displayW = canvas.clientWidth || 360;
-        const displayH = canvas.clientHeight || 480;
-        const targetW = Math.max(2, Math.round(displayW * dpr));
-        const targetH = Math.max(2, Math.round(displayH * dpr));
+        const targetW = Math.max(2, Math.round(rect.width * dpr));
+        const targetH = Math.max(2, Math.round(rect.height * dpr));
 
         if (canvas.width !== targetW || canvas.height !== targetH) {
           canvas.width = targetW;
@@ -3248,16 +3256,14 @@ export default function App() {
 
         const ctx = canvas.getContext('2d');
         if (ctx) {
-          // Sanfte Zoom-Interpolation
           smoothZoomRef.current += (zoomScaleRef.current - smoothZoomRef.current) * 0.22;
           const zoom = smoothZoomRef.current;
 
           const vw = video.videoWidth;
           const vh = video.videoHeight;
-          const canvasRatio = targetW / targetH;
           const videoRatio = vw / vh;
+          const canvasRatio = targetW / targetH;
 
-          // Object-Cover-Crop berechnen
           let cropW = vw;
           let cropH = vh;
           if (videoRatio > canvasRatio) {
@@ -3266,10 +3272,8 @@ export default function App() {
             cropH = vw / canvasRatio;
           }
 
-          // Aktuellen Zoom anwenden
           cropW /= zoom;
           cropH /= zoom;
-
           const sx = (vw - cropW) / 2;
           const sy = (vh - cropH) / 2;
 
@@ -3283,44 +3287,67 @@ export default function App() {
         }
       }
 
-      rafId = requestAnimationFrame(renderLoop);
+      rafId = requestAnimationFrame(renderViewfinder);
     };
 
-    rafId = requestAnimationFrame(renderLoop);
+    rafId = requestAnimationFrame(renderViewfinder);
     return () => {
       if (rafId !== null) cancelAnimationFrame(rafId);
     };
-  }, [isDemoMode, aspectIndex]);
+  }, [isDemoMode]);
 
-  // Optionales DeviceOrientationEvent für Horizont-Wasserwaage & Sparkle-Neigung
+  // Interaktives Demo-Canvas rendern, wenn Demo-Modus aktiv ist
+  useEffect(() => {
+    if (!isDemoMode) return;
+    const canvas = demoCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    drawDemoScene(ctx, canvas.width, canvas.height, demoScene, facingMode, demoPan.x, demoPan.y);
+  }, [isDemoMode, demoScene, facingMode, demoPan]);
+
+  // Geräte-Neigung (DeviceOrientationEvent) für Sparkle-Scanner & Horizont-Wasserwaage
   useEffect(() => {
     if (!sparkleMode && !proControlsOpen) {
-      deviceTiltRef.current = { beta: null, gamma: null };
       setHorizonAngle(0);
       return;
     }
+
     const handleOrientation = (e) => {
-      if (typeof e.beta === 'number' && typeof e.gamma === 'number') {
-        deviceTiltRef.current = { beta: e.beta, gamma: e.gamma };
-        // Neigungswinkel für Horizont-Wasserwaage glätten (Desktop ohne Event bleibt ruhig bei 0°)
-        const rawTilt = Math.abs(e.beta) > 45 ? e.gamma : e.gamma;
-        setHorizonAngle((prev) => prev * 0.72 + rawTilt * 0.28);
+      const beta = typeof e.beta === 'number' ? e.beta : null;
+      const gamma = typeof e.gamma === 'number' ? e.gamma : null;
+      deviceTiltRef.current = { beta, gamma };
+      if (gamma !== null) {
+        setHorizonAngle((prev) => prev + (gamma - prev) * 0.25);
       }
     };
+
     window.addEventListener('deviceorientation', handleOrientation);
     return () => window.removeEventListener('deviceorientation', handleOrientation);
   }, [sparkleMode, proControlsOpen]);
 
-  // KI-Kompositions-Scanner: Live-Sobel-Kanten- & Kontrast-Analyse alle 400ms
+  // KI-Kompositions-Scanner: Schnelle Offscreen-Analyse (48x64px, alle 90ms) -> schreibt nur in targetBoxRef (kein React-State-Lag)
   useEffect(() => {
-    if (!sparkleMode) return;
-
-    if (!analysisCanvasRef.current) {
-      const offscreen = document.createElement('canvas');
-      offscreen.width = 96;
-      offscreen.height = 128;
-      analysisCanvasRef.current = offscreen;
+    if (!sparkleMode) {
+      setSparkleLocked(false);
+      sparkleStatusDebounceRef.current = {
+        pendingText: '',
+        pendingLocked: false,
+        since: 0,
+        committedText: '',
+      };
+      return;
     }
+
+    if (!sparkleAnalysisCanvasRef.current) {
+      const offscreen = document.createElement('canvas');
+      offscreen.width = 48;
+      offscreen.height = 64;
+      sparkleAnalysisCanvasRef.current = offscreen;
+    }
+
+    const DEADZONE = 0.03; // Änderungen unter 3% ignorieren -> kein Zittern bei ruhiger Hand
+    const STATUS_DEBOUNCE_MS = 400; // Status-Text 400ms entprellen -> kein Flackern
 
     const analyzeFrame = () => {
       const sourceEl =
@@ -3329,7 +3356,7 @@ export default function App() {
           : demoCanvasRef.current;
       if (!sourceEl) return;
 
-      const offscreen = analysisCanvasRef.current;
+      const offscreen = sparkleAnalysisCanvasRef.current;
       const w = offscreen.width;
       const h = offscreen.height;
       const ctx = offscreen.getContext('2d', { willReadFrequently: true });
@@ -3350,17 +3377,19 @@ export default function App() {
         }
         const avgLum = lumSum / (w * h);
 
-        // Realistische EXIF-Werte aus der Szenenhelligkeit ableiten (nur wenn Pro Controls auf AUTO stehen)
+        // Realistische EXIF-Werte nur bei echter Änderung in den State schreiben
         if (isAutoPro) {
           const shutter =
             avgLum > 165 ? '1/1000' : avgLum > 130 ? '1/500' : avgLum > 95 ? '1/250' : avgLum > 65 ? '1/125' : '1/60';
           const iso = avgLum > 150 ? 100 : avgLum > 110 ? 200 : avgLum > 75 ? 400 : 800;
-          setExifMeta({ shutter, iso });
+          setExifMeta((prev) =>
+            prev.shutter === shutter && prev.iso === iso ? prev : { shutter, iso }
+          );
         }
 
-        // 12x16 Grid: Sobel-Kantenenergie pro Zelle berechnen
-        const cols = 12;
-        const rows = 16;
+        // 8x10 Grid auf 48x64px: extrem schnelle Sobel-Kantenenergie pro Zelle
+        const cols = 8;
+        const rows = 10;
         const cellW = w / cols;
         const cellH = h / rows;
         const energies = new Float32Array(cols * rows);
@@ -3441,16 +3470,40 @@ export default function App() {
         }
 
         // Optimalen Zielrahmen um den Schwerpunkt berechnen
-        const boxW = Math.min(0.84, Math.max(0.54, 0.58 + areaRatio * 0.45));
-        const boxH = Math.min(0.84, Math.max(0.54, 0.58 + areaRatio * 0.45));
-        const targetX = Math.min(0.82, Math.max(0.18, cx * 0.65 + bestAnchor.x * 0.35));
-        const targetY = Math.min(0.82, Math.max(0.18, cy * 0.65 + bestAnchor.y * 0.35));
-        const boxX = Math.min(1 - boxW - 0.04, Math.max(0.04, targetX - boxW / 2));
-        const boxY = Math.min(1 - boxH - 0.04, Math.max(0.04, targetY - boxH / 2));
+        const nextWidth = Math.min(0.84, Math.max(0.54, 0.58 + areaRatio * 0.45));
+        const nextHeight = Math.min(0.84, Math.max(0.54, 0.58 + areaRatio * 0.45));
+        const nextTargetX = Math.min(0.82, Math.max(0.18, cx * 0.65 + bestAnchor.x * 0.35));
+        const nextTargetY = Math.min(0.82, Math.max(0.18, cy * 0.65 + bestAnchor.y * 0.35));
+        const nextX = Math.min(1 - nextWidth - 0.04, Math.max(0.04, nextTargetX - nextWidth / 2));
+        const nextY = Math.min(1 - nextHeight - 0.04, Math.max(0.04, nextTargetY - nextHeight / 2));
 
-        // Offset zur Sucher-Mitte + optionale Geräte-Neigung
-        const dx = targetX - 0.5;
-        const dy = targetY - 0.5;
+        // 3%-Deadzone: Zielposition nur aktualisieren, wenn Änderung >= 3% ist
+        const prevTarget = targetBoxRef.current;
+        const maxBoxDelta = Math.max(
+          Math.abs(nextX - prevTarget.x),
+          Math.abs(nextY - prevTarget.y),
+          Math.abs(nextWidth - prevTarget.width),
+          Math.abs(nextHeight - prevTarget.height)
+        );
+        const maxPointDelta = Math.max(
+          Math.abs(nextTargetX - prevTarget.targetX),
+          Math.abs(nextTargetY - prevTarget.targetY)
+        );
+
+        if (maxBoxDelta >= DEADZONE) {
+          prevTarget.x = nextX;
+          prevTarget.y = nextY;
+          prevTarget.width = nextWidth;
+          prevTarget.height = nextHeight;
+        }
+        if (maxPointDelta >= DEADZONE) {
+          prevTarget.targetX = nextTargetX;
+          prevTarget.targetY = nextTargetY;
+        }
+
+        // Offset zur Sucher-Mitte + optionale Geräte-Neigung auf Basis des stabilisierten Zielpunkts
+        const dx = prevTarget.targetX - 0.5;
+        const dy = prevTarget.targetY - 0.5;
         const tiltGamma = deviceTiltRef.current.gamma;
         const tiltOff = typeof tiltGamma === 'number' && Math.abs(tiltGamma) > 14 ? tiltGamma : 0;
 
@@ -3470,25 +3523,92 @@ export default function App() {
           isLocked = true;
         }
 
-        setStatusMessage(instruction);
-        setSparkleFrame((prev) => ({
-          x: prev.x + (boxX - prev.x) * 0.42,
-          y: prev.y + (boxY - prev.y) * 0.42,
-          w: prev.w + (boxW - prev.w) * 0.42,
-          h: prev.h + (boxH - prev.h) * 0.42,
-          targetX: prev.targetX + (targetX - prev.targetX) * 0.45,
-          targetY: prev.targetY + (targetY - prev.targetY) * 0.45,
-          locked: isLocked,
-        }));
+        // Status-Text & Lock-Status mit ~400ms Debounce aktualisieren (kein Flackern)
+        const now = performance.now();
+        const db = sparkleStatusDebounceRef.current;
+        if (instruction !== db.pendingText || isLocked !== db.pendingLocked) {
+          db.pendingText = instruction;
+          db.pendingLocked = isLocked;
+          db.since = now;
+        } else if (now - db.since >= STATUS_DEBOUNCE_MS) {
+          if (db.committedText !== instruction) {
+            db.committedText = instruction;
+            setStatusMessage(instruction);
+          }
+          setSparkleLocked((prev) => (prev === isLocked ? prev : isLocked));
+        }
       } catch {
         // Fallback bei nicht-lesbarem Frame
       }
     };
 
     analyzeFrame();
-    const timer = setInterval(analyzeFrame, 400);
+    const timer = setInterval(analyzeFrame, 90);
     return () => clearInterval(timer);
   }, [sparkleMode, isDemoMode, isAutoPro]);
+
+  // 60/120-FPS LERP-Animation & direktes DOM-Update (ohne React Re-Renders)
+  useEffect(() => {
+    if (!sparkleMode) return;
+
+    let rafId = null;
+
+    const applyBoxToDom = () => {
+      const container = viewfinderRef.current;
+      if (!container) return;
+
+      const cw = container.clientWidth;
+      const ch = container.clientHeight;
+      if (cw <= 0 || ch <= 0) return;
+
+      const current = currentBoxRef.current;
+
+      if (frameRef.current) {
+        const px = current.x * cw;
+        const py = current.y * ch;
+        const pw = current.width * cw;
+        const ph = current.height * ch;
+        frameRef.current.style.transform = `translate3d(${px.toFixed(2)}px, ${py.toFixed(2)}px, 0)`;
+        frameRef.current.style.width = `${pw.toFixed(2)}px`;
+        frameRef.current.style.height = `${ph.toFixed(2)}px`;
+      }
+
+      if (crosshairRef.current) {
+        const tx = current.targetX * cw;
+        const ty = current.targetY * ch;
+        crosshairRef.current.style.transform = `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0) translate(-50%, -50%)`;
+      }
+
+      if (guideLineRef.current) {
+        guideLineRef.current.setAttribute('x2', `${(current.targetX * 100).toFixed(2)}%`);
+        guideLineRef.current.setAttribute('y2', `${(current.targetY * 100).toFixed(2)}%`);
+      }
+    };
+
+    // Sofort initial positionieren, damit es beim Öffnen keinen Sprung gibt
+    applyBoxToDom();
+
+    const animateFrame = () => {
+      const target = targetBoxRef.current;
+      const current = currentBoxRef.current;
+
+      // Butterweiches LERP-Gleiten in jedem Display-Frame
+      current.x += (target.x - current.x) * 0.12;
+      current.y += (target.y - current.y) * 0.12;
+      current.width += (target.width - current.width) * 0.12;
+      current.height += (target.height - current.height) * 0.12;
+      current.targetX += (target.targetX - current.targetX) * 0.12;
+      current.targetY += (target.targetY - current.targetY) * 0.12;
+
+      applyBoxToDom();
+      rafId = requestAnimationFrame(animateFrame);
+    };
+
+    rafId = requestAnimationFrame(animateFrame);
+    return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    };
+  }, [sparkleMode]);
 
   // Manuelle EXIF-Werte synchronisieren, sobald Pro Controls geändert werden
   useEffect(() => {
@@ -3749,12 +3869,13 @@ export default function App() {
     const srcH = sourceEl?.videoHeight || sourceEl?.height || 1200;
 
     const useAiCrop = sparkleMode && sparkleAutoCrop;
+    const activeSparkleBox = currentBoxRef.current;
     // RAW speichert in maximaler Auflösung als unkomprimiertes PNG
     const baseWidth = isRaw ? Math.min(2400, Math.max(1920, srcW)) : 1080;
     const baseHeight = Math.round(baseWidth / currentAspect.ratio);
 
-    const targetWidth = useAiCrop ? Math.round(baseWidth * sparkleFrame.w) : baseWidth;
-    const targetHeight = useAiCrop ? Math.round(baseHeight * sparkleFrame.h) : baseHeight;
+    const targetWidth = useAiCrop ? Math.round(baseWidth * activeSparkleBox.width) : baseWidth;
+    const targetHeight = useAiCrop ? Math.round(baseHeight * activeSparkleBox.height) : baseHeight;
     canvas.width = targetWidth;
     canvas.height = targetHeight;
 
@@ -3789,10 +3910,10 @@ export default function App() {
 
       // Falls Sparkle Auto-Crop aktiv ist, präzise auf den gelben Rahmen zuschneiden
       if (useAiCrop) {
-        sx += cropW * sparkleFrame.x;
-        sy += cropH * sparkleFrame.y;
-        cropW *= sparkleFrame.w;
-        cropH *= sparkleFrame.h;
+        sx += cropW * activeSparkleBox.x;
+        sy += cropH * activeSparkleBox.y;
+        cropW *= activeSparkleBox.width;
+        cropH *= activeSparkleBox.height;
       }
 
       // Frontkamera spiegeln
@@ -3867,7 +3988,6 @@ export default function App() {
     isRaw,
     persistPhotosToStorage,
     sparkleAutoCrop,
-    sparkleFrame,
     sparkleMode,
   ]);
 
@@ -4663,30 +4783,28 @@ export default function App() {
               </div>
             )}
 
-            {/* KI-Kompositions-Scanner: Gelber Rahmen, Führungslinie & Fadenkreuz */}
+            {/* KI-Kompositions-Scanner: Gelber Rahmen, Führungslinie & Fadenkreuz (60–120 FPS Direct DOM) */}
             {sparkleMode && (
               <div className="absolute inset-0 z-20 pointer-events-none">
-                {/* Gestrichelte Führungslinie von Sucher-Mitte zum optimalen Zielpunkt + Fadenkreuz */}
+                {/* Gestrichelte Führungslinie von Sucher-Mitte zum optimalen Zielpunkt */}
                 <svg className="w-full h-full">
                   <line
+                    ref={guideLineRef}
                     x1="50%"
                     y1="50%"
-                    x2={`${sparkleFrame.targetX * 100}%`}
-                    y2={`${sparkleFrame.targetY * 100}%`}
-                    stroke={sparkleFrame.locked ? '#4ADE80' : '#E8C547'}
+                    x2="50%"
+                    y2="50%"
+                    stroke={sparkleLocked ? '#4ADE80' : '#E8C547'}
                     strokeWidth="1.25"
                     strokeDasharray="4 4"
                     strokeOpacity="0.85"
                   />
                 </svg>
 
-                {/* Gelbes Fadenkreuz (+) am optimalen Zielpunkt */}
+                {/* Gelbes Fadenkreuz (+) am optimalen Zielpunkt — direkt über Ref animiert */}
                 <div
-                  style={{
-                    left: `${sparkleFrame.targetX * 100}%`,
-                    top: `${sparkleFrame.targetY * 100}%`,
-                  }}
-                  className="absolute -translate-x-1/2 -translate-y-1/2 transition-all duration-300 ease-out"
+                  ref={crosshairRef}
+                  className="absolute top-0 left-0 will-change-transform"
                 >
                   <svg width="16" height="16" viewBox="0 0 16 16">
                     <line
@@ -4694,7 +4812,7 @@ export default function App() {
                       y1="8"
                       x2="15"
                       y2="8"
-                      stroke={sparkleFrame.locked ? '#4ADE80' : '#E8C547'}
+                      stroke={sparkleLocked ? '#4ADE80' : '#E8C547'}
                       strokeWidth="1.5"
                       strokeLinecap="round"
                     />
@@ -4703,23 +4821,18 @@ export default function App() {
                       y1="1"
                       x2="8"
                       y2="15"
-                      stroke={sparkleFrame.locked ? '#4ADE80' : '#E8C547'}
+                      stroke={sparkleLocked ? '#4ADE80' : '#E8C547'}
                       strokeWidth="1.5"
                       strokeLinecap="round"
                     />
                   </svg>
                 </div>
 
-                {/* Gelber Kompositions-Rahmen */}
+                {/* Gelber Kompositions-Rahmen — direkt über Ref (translate3d, width, height) animiert */}
                 <div
-                  style={{
-                    left: `${sparkleFrame.x * 100}%`,
-                    top: `${sparkleFrame.y * 100}%`,
-                    width: `${sparkleFrame.w * 100}%`,
-                    height: `${sparkleFrame.h * 100}%`,
-                  }}
-                  className={`absolute border-2 rounded-xl transition-all duration-300 ease-out ${
-                    sparkleFrame.locked
+                  ref={frameRef}
+                  className={`absolute top-0 left-0 border-2 rounded-xl will-change-transform transition-colors duration-200 ${
+                    sparkleLocked
                       ? 'animate-lock-pulse border-[#4ADE80]'
                       : 'border-[#E8C547] shadow-[0_0_18px_rgba(232,197,71,0.45)]'
                   }`}
@@ -4730,7 +4843,7 @@ export default function App() {
                   <span className="absolute -bottom-0.5 -left-0.5 w-3 h-3 border-b-2 border-l-2 border-white/80 rounded-bl-md" />
                   <span className="absolute -bottom-0.5 -right-0.5 w-3 h-3 border-b-2 border-r-2 border-white/80 rounded-br-md" />
 
-                  {sparkleFrame.locked && (
+                  {sparkleLocked && (
                     <div className="absolute -top-6 left-1/2 -translate-x-1/2 flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#4ADE80]/20 border border-[#4ADE80]/60 backdrop-blur-md">
                       <Check className="w-2.5 h-2.5 text-[#4ADE80]" strokeWidth={2.5} />
                       <span className="text-[9px] font-semibold tracking-widest uppercase text-[#4ADE80]">
